@@ -3,10 +3,10 @@
 // A report is a frozen snapshot of one period (weekly or monthly) made
 // of statistics and metadata only — call counts and tokens, blocked
 // and desensitised call counts, the top risk events by category,
-// channel health, token and terminal overviews, and the exception
-// flow. It never contains request or response text, matched sensitive
-// values, or any other sensitive original: the numbers are aggregated
-// from the hash-chained audit log (the same source F2 usage stats
+// channel health, token and terminal overviews, the exception flow,
+// and managed file-read decisions (F42). It never contains request
+// or response text, matched sensitive values, or any other sensitive
+// original: the numbers are aggregated from the hash-chained audit log (the same source F2 usage stats
 // read), and the channel/token/terminal sections are point-in-time
 // counts taken when the report is generated.
 //
@@ -115,6 +115,24 @@ type ExceptionFlow struct {
 	GrantsUsed int64 `json:"grants_used"`
 }
 
+// DirReadOverview aggregates managed file-read decisions (F42) inside
+// the period, from terminal_dir_read / terminal_dir_read_denied audit
+// events. Only counts and directory names — never file names or
+// content. Directory names are the same values the audit log already
+// carries (the bound directory for registered reads, the file's
+// parent directory for unregistered ones), so the section adds no new
+// exposure beyond the audit log the same audience can already read.
+type DirReadOverview struct {
+	Total        int64   `json:"total"`
+	Allowed      int64   `json:"allowed"`       // decision=allow (原文)
+	Summary      int64   `json:"summary"`       // decision=summary (仅摘要)
+	Denied       int64   `json:"denied"`        // decision=deny
+	Unregistered int64   `json:"unregistered"`  // registered=false reads
+	ByLevel      []Count `json:"by_level"`      // reads per data level
+	ByDir        []Count `json:"by_dir"`        // top 10 directories by reads
+	DeniedByDir  []Count `json:"denied_by_dir"` // top 5 directories by denials
+}
+
 // AuditSection records what the report itself was built from.
 type AuditSection struct {
 	EventsInWindow int64 `json:"events_in_window"`
@@ -167,6 +185,7 @@ type Report struct {
 	TokenOverview TokenOverview    `json:"token_overview"`
 	Terminals     TerminalOverview `json:"terminals"`
 	Exceptions    ExceptionFlow    `json:"exceptions"`
+	DirReads      DirReadOverview  `json:"dir_reads"`
 	Audit         AuditSection     `json:"audit"`
 
 	// Note is the honesty disclaimer carried by every report: the
@@ -231,8 +250,10 @@ func inScope(ev audit.Event) (ok, blocked bool) {
 }
 
 // isRisk reports whether an audit event is a risk shape the report
-// surfaces: a blocked call, an account lockout, a budget warning, or
-// a rate-limit refusal.
+// surfaces: a blocked call, an account lockout, a budget warning, a
+// rate-limit refusal, or a denied managed file read (F42: the
+// backlog requires denied directory reads to reach the compliance
+// report, not just the alert channel).
 func isRisk(ev audit.Event) bool {
 	switch {
 	case ev.Kind == "violation":
@@ -242,6 +263,8 @@ func isRisk(ev audit.Event) bool {
 	case ev.Kind == "budget" && ev.Action == "budget_threshold":
 		return true
 	case ev.Kind == "rate_limit":
+		return true
+	case ev.Kind == "terminal" && ev.Action == "terminal_dir_read_denied":
 		return true
 	default:
 		return false
@@ -262,6 +285,23 @@ func riskReason(ev audit.Event) string {
 		return strings.Split(f, ",")[0]
 	}
 	return ""
+}
+
+// dirReadDecision reads the per-read decision from a directory-read
+// audit event's detail, falling back to the event action when the
+// detail is missing (older events) — a denied action is a deny, any
+// other directory-read event is an allow.
+func dirReadDecision(ev audit.Event) string {
+	if ev.Detail != nil {
+		switch ev.Detail["decision"] {
+		case "allow", "summary", "deny":
+			return ev.Detail["decision"]
+		}
+	}
+	if ev.Action == "terminal_dir_read_denied" {
+		return "deny"
+	}
+	return "allow"
 }
 
 // Generate folds the audit events inside [start, end) plus the
@@ -324,6 +364,9 @@ func Generate(events []audit.Event, snap Snapshot, period string, start, end tim
 	reasons := map[string]int64{}
 	findings := map[string]int64{}
 	blockedByUser := map[string]int64{}
+	dirLevels := map[string]int64{}
+	dirDirs := map[string]int64{}
+	deniedDirs := map[string]int64{}
 	// Risk shapes group by (kind, action); Reason is the most
 	// frequent reason inside the group (ties break alphabetically),
 	// so the dominant shape stays one row while the detail lives in
@@ -410,6 +453,30 @@ func Generate(events []audit.Event, snap Snapshot, period string, start, end tim
 			rep.Exceptions.Revoked++
 		case ev.Kind == "exception" && ev.Action == "exception_grant_used":
 			rep.Exceptions.GrantsUsed++
+		case ev.Kind == "terminal" && (ev.Action == "terminal_dir_read" || ev.Action == "terminal_dir_read_denied"):
+			// F42 managed file reads: counts and directory names
+			// only. The per-read decision lives in the detail
+			// (allow | summary | deny); the level and directory
+			// likewise. The event's own DataLevel is unset for
+			// these events, so the detail is authoritative here.
+			decision := dirReadDecision(ev)
+			rep.DirReads.Total++
+			switch decision {
+			case "allow":
+				rep.DirReads.Allowed++
+			case "summary":
+				rep.DirReads.Summary++
+			case "deny":
+				rep.DirReads.Denied++
+			}
+			if ev.Detail["registered"] == "false" {
+				rep.DirReads.Unregistered++
+			}
+			tally(dirLevels, ev.Detail["level"])
+			tally(dirDirs, ev.Detail["dir"])
+			if decision == "deny" {
+				tally(deniedDirs, ev.Detail["dir"])
+			}
 		}
 	}
 
@@ -452,6 +519,9 @@ func Generate(events []audit.Event, snap Snapshot, period string, start, end tim
 	rep.BlockedByReason = flattenCounts(reasons, 0)
 	rep.BlockedByFinding = flattenCounts(findings, 0)
 	rep.BlockedByUser = flattenCounts(blockedByUser, 5)
+	rep.DirReads.ByLevel = flattenCounts(dirLevels, 0)
+	rep.DirReads.ByDir = flattenCounts(dirDirs, 10)
+	rep.DirReads.DeniedByDir = flattenCounts(deniedDirs, 5)
 
 	rep.TopRiskEvents = make([]RiskEvent, 0, len(risks))
 	for k, n := range risks {
@@ -647,6 +717,30 @@ func WriteCSV(w io.Writer, rep *Report) error {
 		return err
 	}
 	if err := row("exceptions", "grants_used", rep.Exceptions.GrantsUsed, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := row("dir_reads", "total", rep.DirReads.Total, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := row("dir_reads", "allowed", rep.DirReads.Allowed, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := row("dir_reads", "summary", rep.DirReads.Summary, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := row("dir_reads", "denied", rep.DirReads.Denied, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := row("dir_reads", "unregistered", rep.DirReads.Unregistered, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := counts("dir_reads_by_level", rep.DirReads.ByLevel); err != nil {
+		return err
+	}
+	if err := counts("dir_reads_by_dir", rep.DirReads.ByDir); err != nil {
+		return err
+	}
+	if err := counts("dir_reads_denied_by_dir", rep.DirReads.DeniedByDir); err != nil {
 		return err
 	}
 	if err := row("audit", "events_in_window", rep.Audit.EventsInWindow, 0, 0, 0); err != nil {

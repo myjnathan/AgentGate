@@ -1176,6 +1176,68 @@ def main():
         s, _ = call("/api/sidecar/stats", token=sess, method="GET")
         check("sidecar stats forbidden for employee", s == 403)
 
+        # F42: directory access policy via the sidecar read proxy.
+        # The smoke sidecar has no directory bindings, so every
+        # read is unregistered -> public -> allow, and says so.
+        # (The allow/summary/deny matrix is covered by the
+        # sidecar unit tests with bindings configured.)
+        import tempfile
+        fd42, p42 = tempfile.mkstemp(prefix="agentgate-f42-", suffix=".txt")
+        os.write(fd42, "公开备忘：周会时间是周五。".encode())
+        os.close(fd42)
+        s, rd42 = scall("/v1/files/read", {"path": p42}, token=tok15)
+        check("F42 unregistered directory reads as public",
+              s == 200 and rd42.get("decision") == "allow"
+              and rd42.get("registered") is False and rd42.get("level") == "public"
+              and "周会" in rd42.get("content", ""))
+        fd42b, p42b = tempfile.mkstemp(prefix="agentgate-f42-", suffix=".txt")
+        os.write(fd42b, "包含 test_sensitive 内容".encode())
+        os.close(fd42b)
+        s, rd42b = scall("/v1/files/read", {"path": p42b}, token=tok15)
+        check("F42 banned word in file is blocked locally",
+              s == 403 and rd42b.get("error", {}).get("code") == "dir_read_blocked")
+        s, rd42c = scall("/v1/files/read", {"path": p42 + ".missing"}, token=tok15)
+        check("F42 missing file is 404",
+              s == 404 and rd42c.get("error", {}).get("code") == "dir_read_not_found")
+        s, sc_status2 = scall("/status", method="GET")
+        check("F42 sidecar status counts dir reads",
+              s == 200 and sc_status2.get("counters", {}).get("dir_reads", 0) >= 2
+              and sc_status2.get("counters", {}).get("dir_denied", 0) >= 1)
+        os.unlink(p42)
+        os.unlink(p42b)
+
+        # F42 slice 2: .docx/.pdf read through the F18 extractors.
+        import zipfile
+        fd42d, p42d = tempfile.mkstemp(prefix="agentgate-f42-", suffix=".docx")
+        os.close(fd42d)
+        with zipfile.ZipFile(p42d, "w") as z:
+            z.writestr("word/document.xml",
+                       '<?xml version="1.0" encoding="UTF-8"?>'
+                       '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                       '<w:p><w:r><w:t>内部操作指南：请按流程执行。</w:t></w:r></w:p>'
+                       '</w:body></w:document>')
+        s, rd42d = scall("/v1/files/read", {"path": p42d}, token=tok15)
+        check("F42 .docx reads as extracted text",
+              s == 200 and rd42d.get("decision") == "allow"
+              and rd42d.get("extracted") is True
+              and "内部操作指南" in rd42d.get("content", ""))
+        os.unlink(p42d)
+        pdf42 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                             "demo", "folders", "机密资料", "供应商准入要求.pdf")
+        s, rd42e = scall("/v1/files/read", {"path": pdf42}, token=tok15)
+        check("F42 demo PDF reads as extracted text",
+              s == 200 and rd42e.get("decision") == "allow"
+              and rd42e.get("extracted") is True
+              and "供应商准入要求" in rd42e.get("content", "")
+              and "营业执照" in rd42e.get("content", ""))
+        fd42f, p42f = tempfile.mkstemp(prefix="agentgate-f42-", suffix=".docx")
+        os.write(fd42f, b"not a zip")
+        os.close(fd42f)
+        s, rd42f = scall("/v1/files/read", {"path": p42f}, token=tok15)
+        check("F42 corrupt .docx stays unreadable",
+              s == 415 and rd42f.get("error", {}).get("code") == "dir_read_not_text")
+        os.unlink(p42f)
+
     # F13: model pricing + department monthly budgets. The demo seed
     # prices mock-eco at $0.50/$1.50 per million tokens and carries a
     # $50/month budget for 研发部 (80% threshold). The crossing call
@@ -1818,6 +1880,20 @@ def main():
     acts24 = [e.get("action") for e in audit24.get("events", [])]
     check("F24 exception audit trail", s == 200 and "exception_requested" in acts24 and "exception_approved" in acts24 and "exception_grant_used" in acts24)
 
+    # F42 slice 4: directory reads aggregate into the report. Post a
+    # deterministic heartbeat carrying dir_reads (the live sidecar's
+    # own 60s heartbeat may or may not have flushed its reads yet,
+    # so assert lower bounds, not exact totals).
+    hb42 = dict(hb)
+    hb42["dir_reads"] = [
+        {"dir": "机密资料", "level": "confidential", "decision": "allow", "registered": True},
+        {"dir": "公司制度", "level": "internal", "decision": "allow", "registered": True},
+        {"dir": "机密资料", "level": "confidential", "decision": "summary", "registered": True},
+        {"dir": "机密资料", "level": "secret", "decision": "deny", "registered": True},
+    ]
+    s, h42 = call("/api/terminals/heartbeat", hb42, token=tok23)
+    check("F42 dir-read heartbeat accepted", s == 200)
+
     # F25: compliance reports — generate this week's report (no date:
     # the server's own today in UTC, so the window always contains
     # this run), preview, export CSV, delete. Totals must reflect the
@@ -1827,6 +1903,12 @@ def main():
     rep25id = rep25.get("id", "")
     check("F25 weekly report generated", s == 201 and rep25id.startswith("rep_") and rep25.get("period") == "weekly")
     check("F25 report totals reflect the run", s == 201 and rep25.get("calls", 0) > 0 and rep25.get("blocked", 0) > 0 and rep25.get("tokens", 0) > 0)
+    dr25 = rep25.get("dir_reads", {})
+    check("F25 report aggregates directory reads",
+          s == 201 and dr25.get("total", 0) >= 4 and dr25.get("allowed", 0) >= 2
+          and dr25.get("summary", 0) >= 1 and dr25.get("denied", 0) >= 1
+          and any(b.get("key") == "confidential" and b.get("count", 0) >= 2 for b in dr25.get("by_level", []))
+          and any(b.get("key") == "机密资料" and b.get("count", 0) >= 3 for b in dr25.get("by_dir", [])))
     check("F25 report window is this week", s == 201 and rep25.get("period_start", "").endswith("T00:00:00Z") and rep25.get("audit", {}).get("chain_valid") is True)
     check("F25 report snapshot sections", s == 201 and rep25.get("channel_total", 0) >= 1 and rep25.get("token_overview", {}).get("total", 0) >= 1 and rep25.get("terminals", {}).get("total", 0) >= 1 and rep25.get("exceptions", {}).get("grants_used", 0) >= 1)
     check("F25 report carries disclaimer", s == 201 and "不是合规认证" in rep25.get("note", ""))
@@ -1838,7 +1920,7 @@ def main():
     check("F25 report listed", s == 200 and any(r.get("id") == rep25id for r in lst25.get("reports", [])))
     s, csv25 = call("/api/reports/" + rep25id + "/export", token=admin_tok, method="GET")
     csv25text = csv25.get("_text", "")
-    check("F25 CSV export", s == 200 and "usage,total," in csv25text and "blocked_by_reason," in csv25text and "top_risk_events," in csv25text)
+    check("F25 CSV export", s == 200 and "usage,total," in csv25text and "blocked_by_reason," in csv25text and "top_risk_events," in csv25text and "dir_reads,total," in csv25text and "dir_reads_by_level,confidential," in csv25text)
     s, _ = call("/api/reports/" + rep25id, token=admin_tok, method="DELETE")
     check("F25 report deleted", s == 200)
 

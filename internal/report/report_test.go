@@ -96,6 +96,21 @@ func TestGenerate(t *testing.T) {
 		func() audit.Event { e := ev("exception", "exception_requested", in(2)); e.Tokens = 0; return e }(),
 		func() audit.Event { e := ev("exception", "exception_approved", in(2)); e.Tokens = 0; return e }(),
 		func() audit.Event { e := ev("exception", "exception_grant_used", in(3)); e.Tokens = 0; return e }(),
+		func() audit.Event { // F42: managed file read, allowed, registered
+			e := ev("terminal", "terminal_dir_read", in(1))
+			e.Detail = map[string]string{"dir": "机密资料", "level": "confidential", "decision": "allow", "registered": "true"}
+			e.Tokens = 0
+			e.CostUSD = 0
+			return e
+		}(),
+		func() audit.Event { // F42: managed file read denied
+			e := ev("terminal", "terminal_dir_read_denied", in(2))
+			e.Decision = "block"
+			e.Detail = map[string]string{"dir": "机密资料", "level": "secret", "decision": "deny", "registered": "true"}
+			e.Tokens = 0
+			e.CostUSD = 0
+			return e
+		}(),
 		// Outside the window: must not be counted anywhere.
 		func() audit.Event { e := ev("model_call", "", start.AddDate(0, 0, 7)); e.Tokens = 99; return e }(),
 		func() audit.Event { e := ev("model_call", "", start.AddDate(0, 0, -1)); e.Tokens = 99; return e }(),
@@ -127,8 +142,8 @@ func TestGenerate(t *testing.T) {
 	if rep.DryRun != 1 {
 		t.Fatalf("dry_run = %d, want 1", rep.DryRun)
 	}
-	if rep.Audit.EventsInWindow != 12 {
-		t.Fatalf("events_in_window = %d, want 12", rep.Audit.EventsInWindow)
+	if rep.Audit.EventsInWindow != 14 {
+		t.Fatalf("events_in_window = %d, want 14", rep.Audit.EventsInWindow)
 	}
 	if !rep.Audit.ChainValid {
 		t.Fatal("chain_valid must pass through from the snapshot")
@@ -160,19 +175,104 @@ func TestGenerate(t *testing.T) {
 	if len(rep.BlockedByUser) != 2 || rep.BlockedByUser[0].Key != "lixiaofeng" || rep.BlockedByUser[0].Count != 2 {
 		t.Fatalf("blocked_by_user = %+v, want lixiaofeng first with 2", rep.BlockedByUser)
 	}
-	// Top risk events: the blocked shape (3) first, then the three
-	// singletons in deterministic order. The blocked shape's reason
-	// is the most frequent one inside the group (all three appear
-	// once, so the alphabetically first wins: banned_word).
-	if len(rep.TopRiskEvents) != 4 {
-		t.Fatalf("top_risk_events = %d, want 4 shapes", len(rep.TopRiskEvents))
+	// Top risk events: the blocked shape (3) first, then the four
+	// singletons in deterministic order (auth, budget, rate_limit,
+	// terminal). The blocked shape's reason is the most frequent one
+	// inside the group (all three appear once, so the alphabetically
+	// first wins: banned_word).
+	if len(rep.TopRiskEvents) != 5 {
+		t.Fatalf("top_risk_events = %d, want 5 shapes", len(rep.TopRiskEvents))
 	}
 	top := rep.TopRiskEvents[0]
 	if top.Kind != "violation" || top.Action != "model_call_blocked" || top.Count != 3 || top.Reason != "banned_word" {
 		t.Fatalf("top risk = %+v, want violation/model_call_blocked/banned_word x3", top)
 	}
+	// The F42 denial is a risk shape too (last, kind "terminal").
+	last := rep.TopRiskEvents[4]
+	if last.Kind != "terminal" || last.Action != "terminal_dir_read_denied" || last.Count != 1 {
+		t.Fatalf("last risk = %+v, want terminal/terminal_dir_read_denied x1", last)
+	}
+	// Directory reads are usage-neutral: they must not pollute the
+	// model-call totals, but they aggregate in their own section.
+	if rep.DirReads.Total != 2 || rep.DirReads.Allowed != 1 || rep.DirReads.Denied != 1 ||
+		rep.DirReads.Summary != 0 || rep.DirReads.Unregistered != 0 {
+		t.Fatalf("dir_reads = %+v, want total/allowed/denied = 2/1/1", rep.DirReads)
+	}
+	if len(rep.DirReads.ByLevel) != 2 || rep.DirReads.ByDir[0].Key != "机密资料" || rep.DirReads.ByDir[0].Count != 2 {
+		t.Fatalf("dir_reads by_level/by_dir = %+v/%+v", rep.DirReads.ByLevel, rep.DirReads.ByDir)
+	}
+	if len(rep.DirReads.DeniedByDir) != 1 || rep.DirReads.DeniedByDir[0].Key != "机密资料" {
+		t.Fatalf("dir_reads denied_by_dir = %+v", rep.DirReads.DeniedByDir)
+	}
 	if rep.Note == "" || !strings.Contains(rep.Note, "不是合规认证") {
 		t.Fatalf("report must carry the evidence-not-certification note, got %q", rep.Note)
+	}
+}
+
+func TestGenerateDirReads(t *testing.T) {
+	start := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	in := func(d int) time.Time { return start.AddDate(0, 0, d) }
+	dirEv := func(action, dir, level, decision, registered string, d int) audit.Event {
+		e := audit.Event{Kind: "terminal", Action: action, Time: in(d), Actor: "lixiaofeng", ActorID: "u1",
+			AgentType: "dsh", Decision: "allow",
+			Detail: map[string]string{"dir": dir, "level": level, "decision": decision, "registered": registered}}
+		if action == "terminal_dir_read_denied" {
+			e.Decision = "block"
+		}
+		return e
+	}
+	events := []audit.Event{
+		dirEv("terminal_dir_read", "机密资料", "confidential", "allow", "true", 0),
+		dirEv("terminal_dir_read", "公司制度", "internal", "allow", "true", 0),
+		dirEv("terminal_dir_read", "机密资料", "confidential", "summary", "true", 1),
+		dirEv("terminal_dir_read_denied", "机密资料", "secret", "deny", "true", 2),
+		dirEv("terminal_dir_read", "/tmp", "public", "allow", "false", 2),
+		dirEv("terminal_dir_read", "机密资料", "confidential", "allow", "true", 3),
+		// Detail without a decision falls back to the action (deny).
+		func() audit.Event {
+			e := dirEv("terminal_dir_read_denied", "绝密档案", "secret", "", "true", 3)
+			delete(e.Detail, "decision")
+			return e
+		}(),
+		// No detail at all: allow by action, unknown level/dir.
+		{Kind: "terminal", Action: "terminal_dir_read", Time: in(4), Actor: "lixiaofeng", ActorID: "u1", Decision: "allow"},
+		// Outside the window: must not be counted anywhere.
+		dirEv("terminal_dir_read", "机密资料", "confidential", "allow", "true", 7),
+	}
+	rep := report.Generate(events, report.Snapshot{}, "weekly", start, end, "admin")
+	if rep.Calls != 0 || rep.Blocked != 0 {
+		t.Fatalf("dir reads must not pollute model-call totals, got calls=%d blocked=%d", rep.Calls, rep.Blocked)
+	}
+	if rep.Audit.EventsInWindow != 8 {
+		t.Fatalf("events_in_window = %d, want 8", rep.Audit.EventsInWindow)
+	}
+	d := rep.DirReads
+	if d.Total != 8 || d.Allowed != 5 || d.Summary != 1 || d.Denied != 2 || d.Unregistered != 1 {
+		t.Fatalf("dir_reads = %+v, want total/allowed/summary/denied/unregistered = 8/5/1/2/1", d)
+	}
+	byLevel := map[string]int64{}
+	for _, c := range d.ByLevel {
+		byLevel[c.Key] = c.Count
+	}
+	if byLevel["confidential"] != 3 || byLevel["internal"] != 1 || byLevel["secret"] != 2 ||
+		byLevel["public"] != 1 || byLevel["unknown"] != 1 {
+		t.Fatalf("by_level = %v", byLevel)
+	}
+	byDir := map[string]int64{}
+	for _, c := range d.ByDir {
+		byDir[c.Key] = c.Count
+	}
+	if byDir["机密资料"] != 4 || byDir["公司制度"] != 1 || byDir["/tmp"] != 1 ||
+		byDir["绝密档案"] != 1 || byDir["unknown"] != 1 {
+		t.Fatalf("by_dir = %v", byDir)
+	}
+	if len(d.DeniedByDir) != 2 || d.DeniedByDir[0].Count != 1 {
+		t.Fatalf("denied_by_dir = %+v, want 机密资料 and 绝密档案 x1 each", d.DeniedByDir)
+	}
+	if len(rep.TopRiskEvents) != 1 || rep.TopRiskEvents[0].Kind != "terminal" ||
+		rep.TopRiskEvents[0].Action != "terminal_dir_read_denied" || rep.TopRiskEvents[0].Count != 2 {
+		t.Fatalf("top risk = %+v, want terminal/terminal_dir_read_denied x2", rep.TopRiskEvents)
 	}
 }
 
@@ -185,6 +285,9 @@ func TestGenerateEmptyWindow(t *testing.T) {
 	if rep.Channels == nil || rep.ByDepartment == nil {
 		t.Fatal("empty-window report must still serialise slices as [], not null")
 	}
+	if rep.DirReads.ByLevel == nil || rep.DirReads.ByDir == nil || rep.DirReads.DeniedByDir == nil {
+		t.Fatal("empty-window dir_reads slices must be [], not null")
+	}
 }
 
 func TestWriteCSV(t *testing.T) {
@@ -195,6 +298,14 @@ func TestWriteCSV(t *testing.T) {
 			e.Decision = "block"
 			e.Detail = map[string]string{"findings": "banned_word"}
 			e.Tokens = 0
+			return e
+		}(),
+		func() audit.Event {
+			e := ev("terminal", "terminal_dir_read", start.Add(2*time.Hour))
+			e.Decision = "allow"
+			e.Detail = map[string]string{"dir": "机密资料", "level": "confidential", "decision": "allow", "registered": "true"}
+			e.Tokens = 0
+			e.CostUSD = 0
 			return e
 		}(),
 	}
@@ -212,7 +323,11 @@ func TestWriteCSV(t *testing.T) {
 		"usage,total,1,0,1,",
 		"blocked_by_finding,banned_word,1,0,0,0",
 		"top_risk_events,violation/model_call_blocked/banned_word,1,0,0,0",
-		"audit,events_in_window,1,0,0,0",
+		"dir_reads,total,1,0,0,0",
+		"dir_reads,allowed,1,0,0,0",
+		"dir_reads_by_level,confidential,1,0,0,0",
+		"dir_reads_by_dir,机密资料,1,0,0,0",
+		"audit,events_in_window,2,0,0,0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("csv missing %q:\n%s", want, out)

@@ -42,6 +42,66 @@ func TestPolicySnapshotVersion(t *testing.T) {
 	}
 }
 
+func TestPolicySnapshotDirectories(t *testing.T) {
+	base := terminal.NewPolicySnapshot([]string{"a"}, nil, false, "internal")
+	with := base.WithDirectories([]terminal.DirMapping{
+		{Name: "机密资料", Level: "confidential"},
+		{Name: "内部制度", Level: "internal"},
+		{Name: "机密资料", Level: "internal"}, // duplicate name: highest wins
+		{Name: "", Level: "public"},       // invalid: dropped
+		{Name: "坏等级", Level: "bogus"},     // invalid: dropped
+	})
+	if !with.Verify() {
+		t.Fatalf("snapshot with directories must verify")
+	}
+	if with.Version == base.Version {
+		t.Fatalf("directories must change the version (old caches must refetch)")
+	}
+	if len(with.Directories) != 2 {
+		t.Fatalf("want 2 valid mappings, got %+v", with.Directories)
+	}
+	// Sorted by name, duplicate resolved to the highest level.
+	if with.Directories[0].Name != "内部制度" || with.Directories[1].Name != "机密资料" ||
+		with.Directories[1].Level != "confidential" {
+		t.Fatalf("directories not sorted/deduped: %+v", with.Directories)
+	}
+	// Tampered directories fail verification.
+	tampered := with
+	tampered.Directories = []terminal.DirMapping{{Name: "机密资料", Level: "public"}}
+	if tampered.Verify() {
+		t.Fatalf("tampered directories must not verify")
+	}
+	// The base snapshot is untouched.
+	if len(base.Directories) != 0 {
+		t.Fatalf("WithDirectories must not mutate the receiver")
+	}
+	// A snapshot without directories still verifies (old clients).
+	if !base.Verify() {
+		t.Fatalf("snapshot without directories must verify")
+	}
+}
+
+func TestDirReadEventValidation(t *testing.T) {
+	ev := terminal.DirReadEvent{Dir: "/data/secret", Level: "secret", Decision: "deny", Registered: true, At: time.Now()}
+	if err := ev.Validate(); err != nil {
+		t.Fatalf("valid event rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*terminal.DirReadEvent)
+	}{
+		{"empty dir", func(e *terminal.DirReadEvent) { e.Dir = "" }},
+		{"bad level", func(e *terminal.DirReadEvent) { e.Level = "bogus" }},
+		{"bad decision", func(e *terminal.DirReadEvent) { e.Decision = "maybe" }},
+	} {
+		e := ev
+		tc.mut(&e)
+		if err := e.Validate(); err == nil {
+			t.Errorf("%s: want validation error, got nil", tc.name)
+		}
+	}
+}
+
 func TestPolicySnapshotAllowsOffline(t *testing.T) {
 	s := terminal.NewPolicySnapshot(nil, nil, false, "internal")
 	for _, tc := range []struct {
@@ -89,6 +149,15 @@ func TestHeartbeatValidation(t *testing.T) {
 		{"offline window reversed", func(h *terminal.Heartbeat) {
 			now := time.Now()
 			h.Offline = &terminal.OfflineSummary{Events: 1, WindowStart: now, WindowEnd: now.Add(-time.Minute)}
+		}},
+		{"too many dir reads", func(h *terminal.Heartbeat) {
+			h.DirReads = make([]terminal.DirReadEvent, 101)
+			for i := range h.DirReads {
+				h.DirReads[i] = terminal.DirReadEvent{Dir: "/data", Level: "public", Decision: "allow"}
+			}
+		}},
+		{"bad dir read", func(h *terminal.Heartbeat) {
+			h.DirReads = []terminal.DirReadEvent{{Dir: "/data", Level: "bogus", Decision: "allow"}}
 		}},
 	} {
 		h := valid

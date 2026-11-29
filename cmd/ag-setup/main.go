@@ -15,6 +15,11 @@
 // With --sidecar, the agent's model base URL points at the local
 // privacy gateway (ag-guard, backlog F15) instead of the enterprise
 // gateway directly; ag-guard must be running on the machine.
+//
+// With -dir (repeatable, backlog F42), a local directory is bound
+// to a registered folder name and merged into the sidecar config
+// (~/.agentgate/guard.json) so the file-read proxy can enforce the
+// directory x tier policy — no hand-editing JSON.
 package main
 
 import (
@@ -30,7 +35,19 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/myjnathan/agentgate/internal/dirpol"
+	"github.com/myjnathan/agentgate/internal/sidecar"
 )
+
+// dirFlag collects repeatable -dir values (local-path=folder-name).
+type dirFlag []string
+
+func (d *dirFlag) String() string { return strings.Join(*d, ",") }
+func (d *dirFlag) Set(v string) error {
+	*d = append(*d, v)
+	return nil
+}
 
 func main() {
 	server := flag.String("server", "http://127.0.0.1:8787", "AgentGate server base URL")
@@ -46,15 +63,22 @@ func main() {
 	// privacy gateway instead of talking to the enterprise gateway
 	// directly. Implies -guard (the sidecar IS the guard) and writes
 	// the sidecar URL as the agent's model base URL.
-	sidecar := flag.Bool("sidecar", false, "route model traffic through the local privacy gateway (ag-guard)")
+	useSidecar := flag.Bool("sidecar", false, "route model traffic through the local privacy gateway (ag-guard)")
 	sidecarURL := flag.String("sidecar-url", "http://127.0.0.1:18765", "local sidecar base URL")
+	// Directory bindings (backlog F42): bind a local directory to a
+	// registered folder so the sidecar's file-read proxy can enforce
+	// the directory x tier policy. Repeatable; written into the
+	// sidecar config (guard.json) after login, never hand-edited.
+	var dirs dirFlag
+	flag.Var(&dirs, "dir", "bind a local directory to a registered folder: <local-path>=<folder-name> (repeatable)")
+	guardConfig := flag.String("guard-config", "", "sidecar config file to write directory bindings into (default ~/.agentgate/guard.json)")
 	flag.Parse()
 
 	// The model base the agent will use: the sidecar when requested,
 	// the gateway directly otherwise.
 	modelBase := *server + "/v1"
 	guardApplied := *guard
-	if *sidecar {
+	if *useSidecar {
 		modelBase = strings.TrimSuffix(*sidecarURL, "/") + "/v1"
 		guardApplied = true
 	}
@@ -132,8 +156,40 @@ approved:
 	for _, p := range wrote {
 		fmt.Println("  wrote:", p)
 	}
+	// 4. Directory bindings (backlog F42): merge into the sidecar
+	// config so the file-read proxy knows which local directories
+	// map to which registered folders. A bound path that does not
+	// exist on this machine (shared drive not mounted yet) is only
+	// a warning: the binding still lands and takes effect once the
+	// drive is mounted; a bad pair is a hard error instead.
+	if len(dirs) > 0 {
+		var bindings []dirpol.Binding
+		for _, raw := range dirs {
+			b, err := dirpol.ParseBinding(raw)
+			if err != nil {
+				fatal("invalid -dir %q: %v", raw, err)
+			}
+			if st, err := os.Stat(b.Path); err != nil || !st.IsDir() {
+				fmt.Printf("提示：目录 %s 在本机不存在或不是目录（共享盘未挂载时也会这样），绑定仍会写入，挂载后生效。\n", b.Path)
+			}
+			bindings = append(bindings, b)
+		}
+		guardPath := *guardConfig
+		if guardPath == "" {
+			guardPath = filepath.Join(home, ".agentgate", "guard.json")
+		}
+		merged, err := sidecar.WriteDirectoryBindings(guardPath, *server, bindings)
+		if err != nil {
+			fatal("write directory bindings: %v", err)
+		}
+		fmt.Printf("目录绑定已写入 %s（共 %d 条）：\n", guardPath, len(merged))
+		for _, b := range merged {
+			fmt.Printf("  %s -> %s\n", b.Path, b.Folder)
+		}
+		fmt.Println("请重启 ag-guard 使绑定生效（ag-guard 只在启动时读取 guard.json）。")
+	}
 	fmt.Println("完成。今后在你的 Agent 中：模型地址指向 " + modelBase + "，MCP 指向 " + *server + "/mcp。")
-	if *sidecar {
+	if *useSidecar {
 		fmt.Println("模型流量经本地隐私网关 ag-guard 脱敏后才离开本机；请确认 ag-guard 正在运行（ag-guard -gateway " + *server + "），否则模型调用会失败。")
 	}
 }

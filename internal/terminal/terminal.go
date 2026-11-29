@@ -73,6 +73,17 @@ func ParseLevel(s string) bool {
 // reconnect, and must never be forwarded on a stale policy.
 const DefaultOfflineMaxLevel = LevelInternal
 
+// DirMapping is one registered folder's name -> data level, the
+// directory half of the policy snapshot (backlog F42). Levels live
+// only on the server (the F18 folder registry, one mapping for both
+// the knowledge base and directory access); the sidecar binds its
+// local paths to these names in its own config. A name the snapshot
+// no longer carries is treated as unregistered on the endpoint.
+type DirMapping struct {
+	Name  string `json:"name"`
+	Level string `json:"level"`
+}
+
 // PolicySnapshot is the server policy a sidecar caches (backlog
 // F23). Version is the SHA-256 of the canonical snapshot content,
 // so the sidecar can tell a stale cache from a current one without
@@ -80,11 +91,12 @@ const DefaultOfflineMaxLevel = LevelInternal
 // for visibility; the sidecar keeps its local dry-run flag and a
 // refresh never flips it.
 type PolicySnapshot struct {
-	Version         string   `json:"version"`
-	BannedWords     []string `json:"banned_words,omitempty"`
-	CustomWords     []string `json:"custom_words,omitempty"`
-	DryRun          bool     `json:"dry_run"`
-	OfflineMaxLevel string   `json:"offline_max_level"`
+	Version         string       `json:"version"`
+	BannedWords     []string     `json:"banned_words,omitempty"`
+	CustomWords     []string     `json:"custom_words,omitempty"`
+	DryRun          bool         `json:"dry_run"`
+	OfflineMaxLevel string       `json:"offline_max_level"`
+	Directories     []DirMapping `json:"directories,omitempty"`
 }
 
 // NewPolicySnapshot builds a snapshot and computes its version. Word
@@ -107,14 +119,54 @@ func NewPolicySnapshot(banned, custom []string, dryRun bool, offlineMaxLevel str
 }
 
 func snapshotVersion(s PolicySnapshot) string {
+	dirs := s.Directories
+	if dirs == nil {
+		dirs = []DirMapping{}
+	}
 	canonical, _ := json.Marshal(struct {
-		BannedWords     []string `json:"banned_words"`
-		CustomWords     []string `json:"custom_words"`
-		DryRun          bool     `json:"dry_run"`
-		OfflineMaxLevel string   `json:"offline_max_level"`
-	}{s.BannedWords, s.CustomWords, s.DryRun, s.OfflineMaxLevel})
+		BannedWords     []string     `json:"banned_words"`
+		CustomWords     []string     `json:"custom_words"`
+		DryRun          bool         `json:"dry_run"`
+		OfflineMaxLevel string       `json:"offline_max_level"`
+		Directories     []DirMapping `json:"directories"`
+	}{s.BannedWords, s.CustomWords, s.DryRun, s.OfflineMaxLevel, dirs})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
+}
+
+// WithDirectories returns a copy of the snapshot carrying the
+// registered folder -> level table (backlog F42). Entries are
+// sorted by name and invalid ones (empty name, unknown level) are
+// dropped, so the same registry always hashes the same way. Two
+// folders sharing a name are resolved to the highest level —
+// ambiguous names fail closed to the strictest level. Adding the
+// table changes the version, so a cache written before F42 fails
+// Verify and is refetched instead of silently enforcing a stale
+// directory table.
+func (s PolicySnapshot) WithDirectories(dirs []DirMapping) PolicySnapshot {
+	byName := map[string]string{}
+	for _, d := range dirs {
+		if d.Name == "" || !ParseLevel(d.Level) {
+			continue
+		}
+		if cur, ok := byName[d.Name]; !ok {
+			byName[d.Name] = d.Level
+		} else {
+			rankNew, _ := levelRank(d.Level)
+			rankCur, _ := levelRank(cur)
+			if rankNew > rankCur {
+				byName[d.Name] = d.Level
+			}
+		}
+	}
+	out := make([]DirMapping, 0, len(byName))
+	for name, level := range byName {
+		out = append(out, DirMapping{Name: name, Level: level})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	s.Directories = out
+	s.Version = snapshotVersion(s)
+	return s
 }
 
 // Verify reports whether the snapshot's version matches its
@@ -184,6 +236,35 @@ func (o OfflineSummary) Validate() error {
 	return nil
 }
 
+// DirReadEvent is one sidecar file-read decision reported through
+// a heartbeat (backlog F42). The directory only — never the file
+// name or content — so a sensitive file name cannot leak into the
+// audit log. Dir is the bound local directory for registered reads,
+// or the file's parent directory for unregistered ones.
+type DirReadEvent struct {
+	Dir        string    `json:"dir"`
+	Level      string    `json:"level"`
+	Decision   string    `json:"decision"` // allow | summary | deny
+	Registered bool      `json:"registered"`
+	At         time.Time `json:"at,omitempty"`
+}
+
+// Validate checks a directory-read event's shape.
+func (e DirReadEvent) Validate() error {
+	if e.Dir == "" || len(e.Dir) > 512 {
+		return fmt.Errorf("dir_read dir must be 1-512 characters")
+	}
+	if !ParseLevel(e.Level) {
+		return fmt.Errorf("dir_read level %q is not a data level", e.Level)
+	}
+	switch e.Decision {
+	case "allow", "summary", "deny":
+	default:
+		return fmt.Errorf("dir_read decision %q is invalid", e.Decision)
+	}
+	return nil
+}
+
 // Heartbeat is one periodic report from an ag-guard sidecar. The
 // agent type and tier are NOT trusted from this body: the server
 // overwrites the agent type from the bearer token and takes the tier
@@ -203,6 +284,12 @@ type Heartbeat struct {
 	GuardApplied  bool                    `json:"guard_applied"`
 	OS            string                  `json:"os,omitempty"`
 	Offline       *OfflineSummary         `json:"offline,omitempty"`
+	// DirReads are the sidecar's file-read decisions since the last
+	// heartbeat (backlog F42): directory, level, decision — never
+	// file names or content. Capped at 100 per heartbeat; a sidecar
+	// with more pending reads reports the oldest 100 and keeps the
+	// rest for the next heartbeat.
+	DirReads []DirReadEvent `json:"dir_reads,omitempty"`
 }
 
 // Validate checks a heartbeat's shape, reusing the attestation
@@ -224,6 +311,14 @@ func (h Heartbeat) Validate() error {
 	}
 	if h.Offline != nil {
 		if err := h.Offline.Validate(); err != nil {
+			return err
+		}
+	}
+	if len(h.DirReads) > 100 {
+		return fmt.Errorf("too many dir_reads (max 100)")
+	}
+	for _, e := range h.DirReads {
+		if err := e.Validate(); err != nil {
 			return err
 		}
 	}
