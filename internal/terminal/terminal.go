@@ -356,6 +356,22 @@ func DriftReasons(report *attest.Report, policy *attest.Policy) []string {
 	return nil
 }
 
+// VersionWarnings returns the non-failing findings of the same
+// appraisal — today only the F40 upgrade grace-period warning
+// (below the minimum version, deadline not yet passed). Unlike
+// drift, a warning does not downgrade and does not alert; it is
+// stored on the terminal record so the admin sees which terminals
+// are running against the upgrade clock.
+func VersionWarnings(report *attest.Report, policy *attest.Policy) []string {
+	if policy == nil {
+		return nil
+	}
+	if v := attest.Evaluate(report, *policy); v.Status == attest.VerdictPass {
+		return v.Warnings
+	}
+	return nil
+}
+
 // OnlineWindow is how recently a terminal must have reported to
 // count as online; OfflineWindow is the age after which it counts
 // as offline. Between the two it is stale — the same freshness
@@ -400,6 +416,11 @@ type Terminal struct {
 	// DriftReasons is the current appraisal against the F14 policy
 	// (empty = no drift). Only reason codes, never hash values.
 	DriftReasons []string `json:"drift_reasons,omitempty"`
+	// VersionWarnings is the current non-failing appraisal (F40):
+	// the upgrade grace-period warning, if any. Empty when the
+	// version is fine or when the appraisal already downgrades
+	// (in which case DriftReasons carries the reason instead).
+	VersionWarnings []string `json:"version_warnings,omitempty"`
 	// PluginAction is the F38 disposition currently in force for
 	// this terminal ("" = none): observe / warn / downgrade /
 	// block_sensitive, set by the latest heartbeat's plugin

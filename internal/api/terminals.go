@@ -109,6 +109,11 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		// uses, so a terminal cannot pass at login and drift
 		// silently afterwards (or vice versa).
 		rec.DriftReasons = terminal.DriftReasons(hb.Report(), st.AttestationPolicies[agentType])
+		// F40: the upgrade grace-period warning rides the same
+		// appraisal — stored on the record (and returned below)
+		// so the terminal list shows which agents are running
+		// against the upgrade clock. It never drifts or alerts.
+		rec.VersionWarnings = terminal.VersionWarnings(hb.Report(), st.AttestationPolicies[agentType])
 		// F38 slice 3: the terminal owner's approved plugin
 		// exceptions are honoured here, so a waived plugin stops
 		// drifting (and its disposition clears) until the
@@ -253,12 +258,17 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	if drift == nil {
 		drift = []string{}
 	}
+	warnings := rec.VersionWarnings
+	if warnings == nil {
+		warnings = []string{}
+	}
 	if pluginUnknown == nil {
 		pluginUnknown = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"terminal_id": rec.ID, "status": rec.Status(now), "drift_reasons": drift,
-		"plugin_unknown": pluginUnknown, "plugin_action": rec.PluginAction,
+		"version_warnings": warnings,
+		"plugin_unknown":   pluginUnknown, "plugin_action": rec.PluginAction,
 		"last_seen": rec.LastSeen,
 		// The sidecar learns its server-authoritative tier here
 		// (backlog F42): a downgraded token tightens directory

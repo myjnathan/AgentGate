@@ -1346,6 +1346,58 @@ def main():
             pass
     check("downgrade alert delivered to webhook", downgrade_alert)
 
+    # F40 slice 1: version policy triple — banned versions and the
+    # forced-upgrade deadline, at login and on heartbeat.
+    s, vp = call("/api/attestation/policies",
+                 {"agent_type": "codex", "min_version": "1.0.0",
+                  "blocked_versions": ["1.0.0", "1.0.1"], "require_report": True}, token=admin_tok)
+    check("F40 version policy created with blocked versions",
+          s == 200 and vp.get("policy", {}).get("blocked_versions") == ["1.0.0", "1.0.1"])
+    s, start40 = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40 = call("/api/setup/device/attest", {"code": start40["code"], "secret": start40["secret"], "report": {"version": "1.0.0"}})
+    check("F40 banned version attestation downgraded",
+          s == 200 and att40.get("verdict", {}).get("status") == "downgraded"
+          and "version_blocked" in att40["verdict"].get("reasons", []))
+    s, start40b = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40b = call("/api/setup/device/attest", {"code": start40b["code"], "secret": start40b["secret"], "report": {"version": "1.0.2"}})
+    check("F40 unbanned version attestation passes",
+          s == 200 and att40b.get("verdict", {}).get("status") == "pass")
+    s, _ = call("/api/attestation/policies",
+                {"agent_type": "codex", "min_version": "2.0.0",
+                 "min_version_deadline": "2999-01-01T00:00:00Z", "require_report": True}, token=admin_tok)
+    s, start40c = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40c = call("/api/setup/device/attest", {"code": start40c["code"], "secret": start40c["secret"], "report": {"version": "1.9.0"}})
+    check("F40 grace period attestation passes with warning",
+          s == 200 and att40c.get("verdict", {}).get("status") == "pass"
+          and "version_upgrade_due" in att40c["verdict"].get("warnings", []))
+    s, _ = call("/api/attestation/policies",
+                {"agent_type": "codex", "min_version": "2.0.0",
+                 "min_version_deadline": "2000-01-01T00:00:00Z", "require_report": True}, token=admin_tok)
+    s, start40d = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40d = call("/api/setup/device/attest", {"code": start40d["code"], "secret": start40d["secret"], "report": {"version": "1.9.0"}})
+    check("F40 overdue upgrade attestation downgraded",
+          s == 200 and att40d.get("verdict", {}).get("status") == "downgraded"
+          and "version_upgrade_overdue" in att40d["verdict"].get("reasons", []))
+    # Heartbeat in the grace period warns without drifting. The
+    # managed token is minted on a passing version first; the
+    # heartbeat then reports the grace-period version.
+    s, _ = call("/api/attestation/policies",
+                {"agent_type": "codex", "min_version": "2.0.0",
+                 "min_version_deadline": "2999-01-01T00:00:00Z", "require_report": True}, token=admin_tok)
+    s, start40e = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40e = call("/api/setup/device/attest", {"code": start40e["code"], "secret": start40e["secret"], "report": {"version": "2.0.0"}})
+    s, appr40 = call("/api/device/approve", {"code": start40e["code"], "device_name": "ci-smoke-f40"}, token=admin_tok)
+    s, poll40 = call("/api/setup/device/poll", {"code": start40e["code"], "secret": start40e["secret"]})
+    tok40 = poll40.get("token", "")
+    s, hb40 = call("/api/terminals/heartbeat",
+                   {"version": "1.9.0", "config_hash": "ab" * 32, "plugins": [],
+                    "guard_applied": True, "os": "linux"}, token=tok40)
+    check("F40 grace period heartbeat warns without drifting",
+          s == 200 and hb40.get("drift_reasons") == []
+          and "version_upgrade_due" in hb40.get("version_warnings", []))
+    s, _ = call("/api/attestation/policies/codex", token=admin_tok, method="DELETE")
+    check("F40 version policy deleted", s == 200)
+
     # F38: plugin policies. CRUD + validation, then the login
     # appraisal: an unlisted plugin downgrades a managed dsh login.
     s, ppl = call("/api/plugin/policies", token=admin_tok, method="GET")

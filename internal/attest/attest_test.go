@@ -3,6 +3,7 @@ package attest
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompareVersion(t *testing.T) {
@@ -229,4 +230,96 @@ func hasReason(v Verdict, want string) bool {
 		}
 	}
 	return false
+}
+
+func hasWarning(v Verdict, want string) bool {
+	for _, w := range v.Warnings {
+		if w == want {
+			return true
+		}
+	}
+	return false
+}
+
+// F40 slice 1: the version policy triple — banned versions and the
+// forced-upgrade deadline — on top of the existing minimum version.
+func TestEvaluateVersionPolicy(t *testing.T) {
+	now := time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC)
+	future := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	past := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+
+	// Banned versions: exact match downgrades, even when the
+	// version clears the minimum; "v" prefix counts as the same
+	// version; anything else passes.
+	blocked := Policy{AgentType: "dsh", MinVersion: "1.0.0",
+		BlockedVersions: []string{"1.2.0", "1.2.1"}, RequireReport: true}
+	bad := &Report{AgentType: "dsh", Version: "1.2.0"}
+	if v := EvaluateAt(bad, blocked, now); v.Status != VerdictDowngraded || !hasReason(v, ReasonVersionBlocked) {
+		t.Errorf("banned version: got %+v, want downgraded/version_blocked", v)
+	}
+	bad.Version = "v1.2.1"
+	if v := EvaluateAt(bad, blocked, now); v.Status != VerdictDowngraded || !hasReason(v, ReasonVersionBlocked) {
+		t.Errorf("banned version with v prefix: got %+v", v)
+	}
+	good := &Report{AgentType: "dsh", Version: "1.2.2"}
+	if v := EvaluateAt(good, blocked, now); v.Status != VerdictPass {
+		t.Errorf("unbanned version: got %+v, want pass", v)
+	}
+	// A banned version below the minimum carries both reasons.
+	bad.Version = "1.2.0"
+	bannedLow := blocked
+	bannedLow.MinVersion = "1.5.0"
+	if v := EvaluateAt(bad, bannedLow, now); v.Status != VerdictDowngraded ||
+		!hasReason(v, ReasonVersionBlocked) || !hasReason(v, ReasonVersionBelowMinimum) {
+		t.Errorf("banned + below minimum: got %+v, want both reasons", v)
+	}
+
+	// Forced-upgrade deadline: below the minimum before the
+	// deadline passes with a warning; at/after it downgrades.
+	deadlined := Policy{AgentType: "dsh", MinVersion: "2.0.0",
+		MinVersionDeadline: &future, RequireReport: true}
+	old := &Report{AgentType: "dsh", Version: "1.9.0"}
+	if v := EvaluateAt(old, deadlined, now); v.Status != VerdictPass || !hasWarning(v, WarnVersionUpgradeDue) {
+		t.Errorf("in grace period: got %+v, want pass/version_upgrade_due", v)
+	}
+	if v := EvaluateAt(old, deadlined, future); v.Status != VerdictDowngraded || !hasReason(v, ReasonVersionUpgradeOverdue) {
+		t.Errorf("at deadline: got %+v, want downgraded/version_upgrade_overdue", v)
+	}
+	if v := EvaluateAt(old, deadlined, future.Add(24*time.Hour)); v.Status != VerdictDowngraded || !hasReason(v, ReasonVersionUpgradeOverdue) {
+		t.Errorf("past deadline: got %+v, want downgraded/version_upgrade_overdue", v)
+	}
+	// At or above the minimum the deadline is irrelevant.
+	newVer := &Report{AgentType: "dsh", Version: "2.0.0"}
+	if v := EvaluateAt(newVer, deadlined, past); v.Status != VerdictPass || len(v.Warnings) > 0 {
+		t.Errorf("current version: got %+v, want clean pass", v)
+	}
+	// A deadline without a minimum version has no effect.
+	noMin := Policy{AgentType: "dsh", MinVersionDeadline: &past, RequireReport: true}
+	if v := EvaluateAt(old, noMin, now); v.Status != VerdictPass {
+		t.Errorf("deadline without minimum: got %+v, want pass", v)
+	}
+	// A warning never survives into a downgraded verdict: the
+	// grace-period version fails on something else instead.
+	guard := deadlined
+	guard.RequireGuard = true
+	unpatched := &Report{AgentType: "dsh", Version: "1.9.0", GuardApplied: false}
+	if v := EvaluateAt(unpatched, guard, now); v.Status != VerdictDowngraded ||
+		!hasReason(v, ReasonGuardNotApplied) || len(v.Warnings) > 0 {
+		t.Errorf("downgraded verdict carries no warnings: got %+v", v)
+	}
+
+	// Validation: banned entries must be versions, list bounded.
+	if err := (Policy{AgentType: "dsh", BlockedVersions: []string{"soon"}}).Validate(); err == nil {
+		t.Error("non-version banned entry must fail policy validation")
+	}
+	if err := (Policy{AgentType: "dsh", BlockedVersions: []string{"1.2.0", "v1.2.1"}}).Validate(); err != nil {
+		t.Errorf("valid banned versions must validate: %v", err)
+	}
+	many := Policy{AgentType: "dsh"}
+	for i := 0; i < 101; i++ {
+		many.BlockedVersions = append(many.BlockedVersions, "1.0.0")
+	}
+	if err := many.Validate(); err == nil {
+		t.Error("101 banned versions must fail policy validation")
+	}
 }

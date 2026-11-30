@@ -666,3 +666,156 @@ func TestTerminalHeartbeatDirReads(t *testing.T) {
 		t.Fatalf("bad dir decision: want 400, got %d", code)
 	}
 }
+
+// F40 slice 1: version policy enforcement rides the heartbeat — a
+// banned version drifts, an overdue upgrade drifts, a version in
+// the grace period warns without drifting, and upgrading clears
+// the drift on the next heartbeat (automatic remediation, no admin
+// click).
+func TestTerminalHeartbeatVersionPolicy(t *testing.T) {
+	srv, _, adminSess, empSess := setupTokensAPI(t)
+
+	call := func(method, path, auth string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	mintToken := func(agent, tier string) string {
+		t.Helper()
+		_, start := call("POST", "/api/setup/device/start", "", map[string]any{"agent_type": agent, "tier": tier})
+		code, _ := start["code"].(string)
+		secret, _ := start["secret"].(string)
+		if s, _ := call("POST", "/api/device/approve", empSess, map[string]any{"code": code, "device_name": "test"}); s != 200 {
+			t.Fatalf("device approve: got %d", s)
+		}
+		_, poll := call("POST", "/api/setup/device/poll", "", map[string]any{"code": code, "secret": secret})
+		tok, _ := poll["token"].(string)
+		if tok == "" {
+			t.Fatalf("device poll returned no token: %v", poll)
+		}
+		return tok
+	}
+	hb := func(tok, version string) (int, map[string]any) {
+		return call("POST", "/api/terminals/heartbeat", tok,
+			map[string]any{"version": version,
+				"config_hash": "abababababababababababababababababababababababababababababababab",
+				"plugins":     []string{}, "guard_applied": true, "os": "linux"})
+	}
+	hasCode := func(list []any, want string) bool {
+		for _, v := range list {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	term := func() map[string]any {
+		code, out := call("GET", "/api/terminals?agent_type=codex", adminSess, nil)
+		if code != 200 {
+			t.Fatalf("list terminals: got %d", code)
+		}
+		list, _ := out["terminals"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("terminals = %d, want 1 codex terminal", len(list))
+		}
+		m, _ := list[0].(map[string]any)
+		return m
+	}
+	// The list omits empty slices (omitempty): read a field as a
+	// list with the two-value assertion, so missing reads as empty.
+	fieldList := func(m map[string]any, key string) []any {
+		l, _ := m[key].([]any)
+		return l
+	}
+
+	tok := mintToken("codex", "byoa")
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "1.0.0",
+			"blocked_versions": []string{"1.0.0"}}); code != 200 {
+		t.Fatalf("create blocked policy: got %d", code)
+	}
+	// Banned version drifts on heartbeat.
+	code, out := hb(tok, "1.0.0")
+	if code != 200 {
+		t.Fatalf("heartbeat banned: got %d %v", code, out)
+	}
+	reasons, _ := out["drift_reasons"].([]any)
+	if !hasCode(reasons, "version_blocked") {
+		t.Fatalf("heartbeat banned drift = %v, want version_blocked", reasons)
+	}
+	// Upgrading to an unbanned version clears the drift.
+	code, out = hb(tok, "1.0.1")
+	if code != 200 {
+		t.Fatalf("heartbeat upgraded: got %d %v", code, out)
+	}
+	reasons, _ = out["drift_reasons"].([]any)
+	if len(reasons) != 0 {
+		t.Fatalf("heartbeat upgraded drift = %v, want empty", reasons)
+	}
+	if m := term(); len(fieldList(m, "drift_reasons")) != 0 {
+		t.Fatalf("terminal drift = %v, want empty after upgrade", m["drift_reasons"])
+	}
+	// Grace period: below the minimum with a future deadline warns
+	// without drifting, and the warning is stored on the record.
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "2.0.0",
+			"min_version_deadline": "2999-01-01T00:00:00Z"}); code != 200 {
+		t.Fatalf("create deadline policy: got %d", code)
+	}
+	code, out = hb(tok, "1.9.0")
+	if code != 200 {
+		t.Fatalf("heartbeat grace: got %d %v", code, out)
+	}
+	reasons, _ = out["drift_reasons"].([]any)
+	warnings, _ := out["version_warnings"].([]any)
+	if len(reasons) != 0 || !hasCode(warnings, "version_upgrade_due") {
+		t.Fatalf("grace heartbeat drift=%v warnings=%v, want no drift + version_upgrade_due", reasons, warnings)
+	}
+	if m := term(); !hasCode(fieldList(m, "version_warnings"), "version_upgrade_due") {
+		t.Fatalf("terminal warnings = %v, want version_upgrade_due", m["version_warnings"])
+	}
+	// Past deadline: the same version now drifts as overdue.
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "2.0.0",
+			"min_version_deadline": "2000-01-01T00:00:00Z"}); code != 200 {
+		t.Fatalf("create overdue policy: got %d", code)
+	}
+	code, out = hb(tok, "1.9.0")
+	if code != 200 {
+		t.Fatalf("heartbeat overdue: got %d %v", code, out)
+	}
+	reasons, _ = out["drift_reasons"].([]any)
+	warnings, _ = out["version_warnings"].([]any)
+	if !hasCode(reasons, "version_upgrade_overdue") || len(warnings) != 0 {
+		t.Fatalf("overdue heartbeat drift=%v warnings=%v, want version_upgrade_overdue only", reasons, warnings)
+	}
+	// Upgrading to the minimum clears drift and warnings together.
+	code, out = hb(tok, "2.0.0")
+	if code != 200 {
+		t.Fatalf("heartbeat final upgrade: got %d %v", code, out)
+	}
+	if len(out["drift_reasons"].([]any)) != 0 || len(out["version_warnings"].([]any)) != 0 {
+		t.Fatalf("upgraded heartbeat = %v, want clean", out)
+	}
+	if code, _ := call("DELETE", "/api/attestation/policies/codex", adminSess, nil); code != 200 {
+		t.Fatalf("delete version policy: got %d", code)
+	}
+}

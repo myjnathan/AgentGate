@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Verdict statuses. "pass" issues the requested tier; "downgraded"
@@ -93,35 +94,57 @@ type PluginEvidence struct {
 // package the platform itself distributed (backlog F20). An agent
 // whose binary hash is not on this list fails attestation, so a
 // tampered or side-loaded binary cannot pass as the distributed one.
+//
+// BlockedVersions is the F40 banned-version list: exact versions
+// with a known vulnerability (or otherwise forbidden). A match
+// downgrades the login no matter what else passes, so a bad build
+// cannot hide behind a passing minimum version.
+//
+// MinVersionDeadline is the F40 forced-upgrade deadline: when set
+// together with MinVersion, a version below the minimum is only a
+// warning until the deadline — the agent keeps working while the
+// admin's upgrade window runs — and becomes a downgrade once the
+// deadline passes. Without a deadline the minimum bites at once,
+// as before. A deadline without a minimum version has no effect.
 type Policy struct {
-	AgentType           string   `json:"agent_type"`
-	MinVersion          string   `json:"min_version,omitempty"`
-	AllowedConfigHashes []string `json:"allowed_config_hashes,omitempty"`
-	AllowedBinaryHashes []string `json:"allowed_binary_hashes,omitempty"`
-	AllowedPlugins      []string `json:"allowed_plugins,omitempty"`
-	BlockedPlugins      []string `json:"blocked_plugins,omitempty"`
-	RequireGuard        bool     `json:"require_guard"`
-	RequireReport       bool     `json:"require_report"`
+	AgentType           string     `json:"agent_type"`
+	MinVersion          string     `json:"min_version,omitempty"`
+	BlockedVersions     []string   `json:"blocked_versions,omitempty"`
+	MinVersionDeadline  *time.Time `json:"min_version_deadline,omitempty"`
+	AllowedConfigHashes []string   `json:"allowed_config_hashes,omitempty"`
+	AllowedBinaryHashes []string   `json:"allowed_binary_hashes,omitempty"`
+	AllowedPlugins      []string   `json:"allowed_plugins,omitempty"`
+	BlockedPlugins      []string   `json:"blocked_plugins,omitempty"`
+	RequireGuard        bool       `json:"require_guard"`
+	RequireReport       bool       `json:"require_report"`
 }
 
 // Verdict is the attestation result. Reasons are stable category
 // codes (version_below_minimum, config_hash_not_allowed, ...), never
 // the offending values, so they are safe to audit and alert on.
+// Warnings are the same kind of code for non-failing findings: the
+// verdict stays "pass", but the caller should surface the warning
+// (the F40 upgrade grace period is the first use).
 type Verdict struct {
-	Status  string   `json:"status"` // pass | downgraded | unverified
-	Reasons []string `json:"reasons,omitempty"`
+	Status   string   `json:"status"` // pass | downgraded | unverified
+	Reasons  []string `json:"reasons,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Reason codes.
 const (
 	ReasonReportMissing       = "report_missing"
 	ReasonVersionBelowMinimum = "version_below_minimum"
-	ReasonConfigHashMissing   = "config_hash_missing"
-	ReasonConfigHashNotAllow  = "config_hash_not_allowed"
-	ReasonBinaryHashMissing   = "binary_hash_missing"
-	ReasonBinaryHashNotAllow  = "binary_hash_not_allowed"
-	ReasonBlockedPlugin       = "blocked_plugin"
-	ReasonPluginNotAllowed    = "plugin_not_allowed"
+	// F40: the reported version is on the banned list, or the
+	// forced-upgrade deadline for the minimum version has passed.
+	ReasonVersionBlocked        = "version_blocked"
+	ReasonVersionUpgradeOverdue = "version_upgrade_overdue"
+	ReasonConfigHashMissing     = "config_hash_missing"
+	ReasonConfigHashNotAllow    = "config_hash_not_allowed"
+	ReasonBinaryHashMissing     = "binary_hash_missing"
+	ReasonBinaryHashNotAllow    = "binary_hash_not_allowed"
+	ReasonBlockedPlugin         = "blocked_plugin"
+	ReasonPluginNotAllowed      = "plugin_not_allowed"
 	// F38: triple-appraisal reasons. A version/hash/source failure
 	// is reported with the specific code so the admin sees *why* a
 	// plugin failed, not just that it did.
@@ -129,6 +152,14 @@ const (
 	ReasonPluginHashMismatch    = "plugin_hash_mismatch"
 	ReasonPluginUnknownSource   = "plugin_unknown_source"
 	ReasonGuardNotApplied       = "guard_not_applied"
+)
+
+// Warning codes (verdict stays "pass").
+const (
+	// WarnVersionUpgradeDue: the reported version is below the
+	// minimum, but the F40 forced-upgrade deadline has not passed
+	// yet — the agent keeps working, the admin sees the clock.
+	WarnVersionUpgradeDue = "version_upgrade_due"
 )
 
 // Validate checks a report's shape: bounded sizes and hex hashes, so
@@ -198,6 +229,14 @@ func (p Policy) Validate() error {
 	if p.MinVersion != "" && !ValidVersion(p.MinVersion) {
 		return fmt.Errorf("min_version %q is not a version", p.MinVersion)
 	}
+	if len(p.BlockedVersions) > 100 {
+		return fmt.Errorf("too many blocked versions (max 100)")
+	}
+	for _, v := range p.BlockedVersions {
+		if v == "" || !ValidVersion(v) {
+			return fmt.Errorf("blocked version %q is not a version", v)
+		}
+	}
 	for _, h := range p.AllowedConfigHashes {
 		if h == "" || len(h) > 128 {
 			return fmt.Errorf("allowed config hash must be 1-128 characters")
@@ -221,9 +260,18 @@ func (p Policy) Validate() error {
 	return nil
 }
 
-// Evaluate appraises a report against a policy. A nil report means
-// the agent submitted no evidence for this login.
+// Evaluate appraises a report against a policy at the current
+// time. A nil report means the agent submitted no evidence for this
+// login.
 func Evaluate(report *Report, policy Policy) Verdict {
+	return EvaluateAt(report, policy, time.Now())
+}
+
+// EvaluateAt is Evaluate with an explicit clock, so the F40
+// forced-upgrade deadline is testable without waiting for a real
+// deadline to pass. The deadline only changes the minimum-version
+// rule; every other rule is time-independent.
+func EvaluateAt(report *Report, policy Policy, now time.Time) Verdict {
 	if report == nil {
 		if policy.RequireReport {
 			return Verdict{Status: VerdictDowngraded, Reasons: []string{ReasonReportMissing}}
@@ -231,8 +279,28 @@ func Evaluate(report *Report, policy Policy) Verdict {
 		return Verdict{Status: VerdictUnverified}
 	}
 	var reasons []string
+	var warnings []string
+	// F40: a banned version downgrades outright — exact match
+	// (CompareVersion == 0, so "v1.2.0" and "1.2.0" are the same
+	// ban), even when the version also clears the minimum.
+	for _, banned := range policy.BlockedVersions {
+		if CompareVersion(report.Version, banned) == 0 {
+			reasons = append(reasons, ReasonVersionBlocked)
+			break
+		}
+	}
 	if policy.MinVersion != "" && CompareVersion(report.Version, policy.MinVersion) < 0 {
-		reasons = append(reasons, ReasonVersionBelowMinimum)
+		switch {
+		case policy.MinVersionDeadline != nil && now.Before(*policy.MinVersionDeadline):
+			// Grace period: still pass, but warn — the setup
+			// tool and the terminal inventory surface the
+			// warning, so the upgrade is visible before it bites.
+			warnings = append(warnings, WarnVersionUpgradeDue)
+		case policy.MinVersionDeadline != nil:
+			reasons = append(reasons, ReasonVersionUpgradeOverdue)
+		default:
+			reasons = append(reasons, ReasonVersionBelowMinimum)
+		}
 	}
 	if len(policy.AllowedConfigHashes) > 0 {
 		if report.ConfigHash == "" {
@@ -272,7 +340,7 @@ func Evaluate(report *Report, policy Policy) Verdict {
 	if len(reasons) > 0 {
 		return Verdict{Status: VerdictDowngraded, Reasons: reasons}
 	}
-	return Verdict{Status: VerdictPass}
+	return Verdict{Status: VerdictPass, Warnings: warnings}
 }
 
 func containsFold(list []string, v string) bool {

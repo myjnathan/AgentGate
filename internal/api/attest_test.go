@@ -183,3 +183,137 @@ func TestAttestationFlow(t *testing.T) {
 		t.Fatalf("delete missing policy: got %d, want 404", code)
 	}
 }
+
+// F40 slice 1: the version policy triple over the attestation API.
+// A banned version downgrades at login; a below-minimum version
+// passes with a warning before the forced-upgrade deadline and
+// downgrades after it; an invalid banned version is rejected.
+func TestAttestationVersionPolicy(t *testing.T) {
+	srv, _, adminSess, _ := setupTokensAPI(t)
+
+	call := func(method, path, sess string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if sess != "" {
+			req.Header.Set("Authorization", "Bearer "+sess)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	startDevice := func(agent, tier string) (string, string) {
+		t.Helper()
+		code, out := call("POST", "/api/setup/device/start", "",
+			map[string]any{"agent_type": agent, "tier": tier})
+		if code != 200 {
+			t.Fatalf("device start: got %d", code)
+		}
+		return out["code"].(string), out["secret"].(string)
+	}
+	attest := func(code, secret string, report map[string]any) (int, map[string]any) {
+		return call("POST", "/api/setup/device/attest", "",
+			map[string]any{"code": code, "secret": secret, "report": report})
+	}
+	verdictOf := func(out map[string]any) map[string]any {
+		v, _ := out["verdict"].(map[string]any)
+		return v
+	}
+	hasCode := func(list []any, want string) bool {
+		for _, v := range list {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Invalid banned version rejected; valid triple persists.
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "1.0.0",
+			"blocked_versions": []string{"soon"}}); code != 400 {
+		t.Fatalf("invalid blocked version: got %d, want 400", code)
+	}
+	code, created := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "1.0.0",
+			"blocked_versions": []string{"1.0.0", "1.0.1"}, "require_report": true})
+	if code != 200 {
+		t.Fatalf("create version policy: got %d (%v)", code, created)
+	}
+	pol, _ := created["policy"].(map[string]any)
+	blocked, _ := pol["blocked_versions"].([]any)
+	if len(blocked) != 2 || blocked[0] != "1.0.0" {
+		t.Fatalf("created policy blocked_versions = %v, want [1.0.0 1.0.1]", blocked)
+	}
+
+	// Banned version downgrades even though it meets the minimum.
+	dcCode, dcSecret := startDevice("codex", "managed")
+	code, out := attest(dcCode, dcSecret, map[string]any{"version": "1.0.0"})
+	if code != 200 {
+		t.Fatalf("attest banned: got %d", code)
+	}
+	v := verdictOf(out)
+	reasons, _ := v["reasons"].([]any)
+	if v["status"] != "downgraded" || !hasCode(reasons, "version_blocked") {
+		t.Fatalf("attest banned verdict = %+v, want downgraded/version_blocked", v)
+	}
+	// The next version up is clean.
+	dcCode, dcSecret = startDevice("codex", "managed")
+	code, out = attest(dcCode, dcSecret, map[string]any{"version": "1.0.2"})
+	if code != 200 || verdictOf(out)["status"] != "pass" {
+		t.Fatalf("attest unbanned: got %d (%v), want pass", code, out)
+	}
+
+	// Forced-upgrade deadline: far-future deadline warns, past
+	// deadline downgrades; the upgrade itself restores a pass.
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "2.0.0",
+			"min_version_deadline": "2999-01-01T00:00:00Z", "require_report": true}); code != 200 {
+		t.Fatalf("create deadline policy: got %d", code)
+	}
+	dcCode, dcSecret = startDevice("codex", "managed")
+	code, out = attest(dcCode, dcSecret, map[string]any{"version": "1.9.0"})
+	if code != 200 {
+		t.Fatalf("attest in grace period: got %d", code)
+	}
+	v = verdictOf(out)
+	warnings, _ := v["warnings"].([]any)
+	if v["status"] != "pass" || !hasCode(warnings, "version_upgrade_due") {
+		t.Fatalf("grace period verdict = %+v, want pass/version_upgrade_due", v)
+	}
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex", "min_version": "2.0.0",
+			"min_version_deadline": "2000-01-01T00:00:00Z", "require_report": true}); code != 200 {
+		t.Fatalf("create overdue policy: got %d", code)
+	}
+	dcCode, dcSecret = startDevice("codex", "managed")
+	code, out = attest(dcCode, dcSecret, map[string]any{"version": "1.9.0"})
+	if code != 200 {
+		t.Fatalf("attest overdue: got %d", code)
+	}
+	v = verdictOf(out)
+	reasons, _ = v["reasons"].([]any)
+	if v["status"] != "downgraded" || !hasCode(reasons, "version_upgrade_overdue") {
+		t.Fatalf("overdue verdict = %+v, want downgraded/version_upgrade_overdue", v)
+	}
+	dcCode, dcSecret = startDevice("codex", "managed")
+	code, out = attest(dcCode, dcSecret, map[string]any{"version": "2.0.0"})
+	if code != 200 || verdictOf(out)["status"] != "pass" {
+		t.Fatalf("attest upgraded: got %d (%v), want pass", code, out)
+	}
+	if code, _ := call("DELETE", "/api/attestation/policies/codex", adminSess, nil); code != 200 {
+		t.Fatalf("delete version policy: got %d, want 200", code)
+	}
+}
