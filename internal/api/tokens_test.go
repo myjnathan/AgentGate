@@ -48,7 +48,18 @@ func setupTokensAPI(t *testing.T) (*httptest.Server, *store.Store, string, strin
 	// demo policy snapshot, so the sidecar policy endpoint works
 	// here exactly as in production.
 	rest.SetSidecarPolicy(func() terminal.PolicySnapshot {
-		return terminal.NewPolicySnapshot(seed.DemoBannedWords, seed.DemoCustomWords, false, terminal.DefaultOfflineMaxLevel)
+		snap := terminal.NewPolicySnapshot(seed.DemoBannedWords, seed.DemoCustomWords, false, terminal.DefaultOfflineMaxLevel)
+		// F42: the directory table rides the same snapshot,
+		// mirroring cmd/agentgate's production closure.
+		var dirs []terminal.DirMapping
+		st.Read(func(s *store.State) {
+			for _, src := range s.KBFolderSources {
+				if src.Enabled {
+					dirs = append(dirs, terminal.DirMapping{Name: src.Name, Level: src.Level.String()})
+				}
+			}
+		})
+		return snap.WithDirectories(dirs)
 	})
 	mux := http.NewServeMux()
 	rest.Register(mux)

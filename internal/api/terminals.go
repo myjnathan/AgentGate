@@ -233,6 +233,22 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_offline_audit", Decision: "allow", Detail: d})
 	}
+	// F42: managed file-read decisions ride the heartbeat. Each
+	// read is one audit event — directory, level and decision only,
+	// never the file name or content. Denials are alertable (see
+	// alert.FromEvent); allows and summaries are routine audit.
+	for _, e := range hb.DirReads {
+		d := map[string]string{"agent_type": agentType, "dir": e.Dir,
+			"level": e.Level, "decision": e.Decision,
+			"registered": strconv.FormatBool(e.Registered)}
+		if e.Decision == "deny" {
+			a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+				Kind: "terminal", Action: "terminal_dir_read_denied", Decision: "block", Detail: d})
+		} else {
+			a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+				Kind: "terminal", Action: "terminal_dir_read", Decision: "allow", Detail: d})
+		}
+	}
 	drift := rec.DriftReasons
 	if drift == nil {
 		drift = []string{}
@@ -244,6 +260,10 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		"terminal_id": rec.ID, "status": rec.Status(now), "drift_reasons": drift,
 		"plugin_unknown": pluginUnknown, "plugin_action": rec.PluginAction,
 		"last_seen": rec.LastSeen,
+		// The sidecar learns its server-authoritative tier here
+		// (backlog F42): a downgraded token tightens directory
+		// decisions on the endpoint without any config change.
+		"tier": tier,
 	})
 }
 
@@ -345,6 +365,10 @@ func (a *API) getSidecarPolicy(w http.ResponseWriter, r *http.Request, u *store.
 		return
 	}
 	snap := a.sidecarPolicyFn()
+	dirs := snap.Directories
+	if dirs == nil {
+		dirs = []terminal.DirMapping{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"source":            "gateway",
 		"version":           snap.Version,
@@ -352,5 +376,9 @@ func (a *API) getSidecarPolicy(w http.ResponseWriter, r *http.Request, u *store.
 		"custom_words":      snap.CustomWords,
 		"dry_run":           snap.DryRun,
 		"offline_max_level": snap.OfflineMaxLevel,
+		// The folder -> level table (backlog F42): the same
+		// registry F18 indexes, so directory access and the
+		// knowledge base can never disagree about a folder.
+		"directories": dirs,
 	})
 }

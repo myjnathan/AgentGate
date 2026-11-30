@@ -27,6 +27,8 @@ func TestFromEventClassification(t *testing.T) {
 		{"attestation downgrade warns", audit.Event{Kind: "attestation", Action: "attest_downgrade"}, true, "warning"},
 		{"terminal drift warns", audit.Event{Kind: "terminal", Action: "terminal_drift"}, true, "warning"},
 		{"unknown plugin warns", audit.Event{Kind: "terminal", Action: "terminal_plugin_unknown"}, true, "warning"},
+		{"dir read denial warns", audit.Event{Kind: "terminal", Action: "terminal_dir_read_denied", Decision: "block"}, true, "warning"},
+		{"dir read allow does not alert", audit.Event{Kind: "terminal", Action: "terminal_dir_read", Decision: "allow"}, false, ""},
 		{"plugin action transition does not alert", audit.Event{Kind: "terminal", Action: "terminal_plugin_action"}, false, ""},
 		{"plugin remediation does not alert", audit.Event{Kind: "terminal", Action: "terminal_plugin_remediated"}, false, ""},
 		{"terminal registration does not alert", audit.Event{Kind: "terminal", Action: "terminal_registered"}, false, ""},

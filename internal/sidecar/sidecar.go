@@ -42,6 +42,12 @@
 // policy cache is the model); decisions made offline are buffered
 // and backfilled through the next heartbeat.
 //
+// F42 adds the managed file-read proxy: POST /v1/files/read
+// enforces the directory x tier policy (allow / summary-only /
+// deny) from the same folder registry F18 indexes, and reports
+// each decision through the heartbeat so reads are audited
+// server-side without file names or content leaving the machine.
+//
 // This round is rule-based detection only (blueprint: "sidecar 先只
 // 做规则检测"); local-model detection is a later round.
 package sidecar
@@ -65,6 +71,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/myjnathan/agentgate/internal/dirpol"
+	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/guard"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
@@ -111,6 +119,17 @@ type Config struct {
 	// refresh succeeds. The file holds word lists and a dry-run
 	// flag — no secret — and is written 0600.
 	PolicyCachePath string `json:"policy_cache_path,omitempty"`
+	// AgentTier is this endpoint's agent tier (managed|byoa), used
+	// by the directory access policy (backlog F42) until a
+	// heartbeat reports the server-authoritative tier. Empty
+	// means byoa (fail-closed: the least privilege).
+	AgentTier string `json:"agent_tier,omitempty"`
+	// Directories binds local directories to registered folder
+	// names (backlog F42). Levels come from the server policy
+	// snapshot; the binding itself is endpoint deployment config
+	// (the same shared folder is mounted at different paths on
+	// different machines).
+	Directories []dirpol.Binding `json:"directories,omitempty"`
 }
 
 // Validate checks the config. The gateway URL must be an http(s)
@@ -145,6 +164,14 @@ func (c Config) Validate() error {
 	if gwHost == strings.ToLower(listen) {
 		return fmt.Errorf("gateway_url points back at the sidecar itself (%s)", listen)
 	}
+	switch c.AgentTier {
+	case "", "managed", "byoa":
+	default:
+		return fmt.Errorf("agent_tier must be managed|byoa")
+	}
+	if err := dirpol.ValidateBindings(c.Directories); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -160,6 +187,88 @@ func LoadConfigFile(path string) (Config, error) {
 		return c, fmt.Errorf("invalid sidecar config %s: %w", path, err)
 	}
 	return c, nil
+}
+
+// WriteDirectoryBindings merges directory bindings into a sidecar
+// config file (backlog F42 slice 3: ag-setup writes guard.json so
+// employees never hand-edit JSON to bind their local folders).
+//
+// The existing file is loaded when present and every other field is
+// preserved untouched; a missing file is created with the given
+// gateway URL as its gateway_url. A binding for a path that is
+// already bound replaces that binding's folder; new paths append.
+// The merged config is validated before anything is written, and
+// the write is atomic (temp file + rename, 0600) following
+// savePolicyCache, so a failed validation or write never leaves a
+// half-written guard.json behind. The merged bindings are returned.
+//
+// The gatewayURL argument only fills an empty gateway_url; an
+// existing value is authoritative and is never overwritten — the
+// endpoint operator's sidecar target wins over the setup-time
+// server. Bindings are deployment config, not attestation evidence:
+// they are not part of the F14 config hash.
+func WriteDirectoryBindings(path, gatewayURL string, bindings []dirpol.Binding) ([]dirpol.Binding, error) {
+	if len(bindings) == 0 {
+		return nil, fmt.Errorf("no directory bindings to write")
+	}
+	if err := dirpol.ValidateBindings(bindings); err != nil {
+		return nil, err
+	}
+	cfg := Config{GatewayURL: gatewayURL, Listen: DefaultListen}
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return nil, fmt.Errorf("invalid sidecar config %s: %w", path, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if cfg.GatewayURL == "" {
+		cfg.GatewayURL = gatewayURL
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = DefaultListen
+	}
+	cfg.Directories = mergeBindings(cfg.Directories, bindings)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	return cfg.Directories, nil
+}
+
+// mergeBindings replaces same-path bindings (by cleaned path) and
+// appends new ones, preserving the existing order otherwise.
+func mergeBindings(existing, added []dirpol.Binding) []dirpol.Binding {
+	merged := append([]dirpol.Binding(nil), existing...)
+	for _, b := range added {
+		clean := filepath.Clean(b.Path)
+		replaced := false
+		for i := range merged {
+			if filepath.Clean(merged[i].Path) == clean {
+				merged[i] = dirpol.Binding{Path: clean, Folder: b.Folder}
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			merged = append(merged, dirpol.Binding{Path: clean, Folder: b.Folder})
+		}
+	}
+	return merged
 }
 
 // Decision is one local policy decision. It carries categories and
@@ -185,6 +294,12 @@ type Counters struct {
 	// vs retryable outages. Both are backfilled via heartbeat.
 	OfflineBlocked     int64 `json:"offline_blocked"`
 	OfflineUnreachable int64 `json:"offline_unreachable"`
+	// DirReads / DirDenied / DirSummaries count managed file-read
+	// decisions (backlog F42): total reads, denials, and
+	// summary-only answers. Reported per read through the heartbeat.
+	DirReads     int64 `json:"dir_reads"`
+	DirDenied    int64 `json:"dir_denied"`
+	DirSummaries int64 `json:"dir_summaries"`
 }
 
 // Status is the GET /status response.
@@ -207,6 +322,12 @@ type Status struct {
 	// OfflineBuffered is the number of outage decisions waiting to
 	// be backfilled through the next heartbeat.
 	OfflineBuffered int `json:"offline_buffered"`
+	// Tier is the effective agent tier for directory access
+	// (backlog F42): the heartbeat response wins, else the local
+	// config, else byoa. DirBindings is the number of configured
+	// local directory bindings.
+	Tier        string `json:"tier"`
+	DirBindings int    `json:"dir_bindings"`
 }
 
 const maxRecentDecisions = 50
@@ -241,6 +362,10 @@ type Server struct {
 	// state (F23). lastToken is the most recent bearer token seen
 	// on a proxied request — memory only, never written to disk —
 	// and is what heartbeats and policy refreshes authenticate with.
+	// tier is the server-authoritative tier from the last heartbeat
+	// response (backlog F42); dirs is the folder -> level table from
+	// the cached policy snapshot; dirReads buffers file-read
+	// decisions for the next heartbeat's backfill.
 	policyMu        sync.Mutex
 	policy          terminal.PolicySnapshot
 	policySource    string // local | gateway | cached
@@ -248,6 +373,9 @@ type Server struct {
 	lastToken       string
 	lastHeartbeat   time.Time
 	offline         []offlineEntry
+	tier            string
+	dirs            []terminal.DirMapping
+	dirReads        []terminal.DirReadEvent
 	binaryHash      string
 	heartbeatEvery  time.Duration // <=0 disables heartbeats
 	done            chan struct{}
@@ -328,8 +456,9 @@ func (s *Server) Stop() {
 
 // ConfigHash is the SHA-256 of the sidecar's effective configuration
 // (gateway URL + enforced word lists + dry-run + agent type +
-// plugins), the value heartbeats report as config_hash so the F14
-// policy can pin it. It changes when a policy refresh lands.
+// plugins + agent tier + directory bindings), the value heartbeats
+// report as config_hash so the F14 policy can pin it. It changes
+// when a policy refresh lands.
 func (s *Server) ConfigHash() string {
 	s.policyMu.Lock()
 	snap := s.policy
@@ -338,13 +467,15 @@ func (s *Server) ConfigHash() string {
 	// config), not the gateway's: a policy refresh never flips
 	// local enforcement on or off, so the hash uses cfg.DryRun.
 	canonical, _ := json.Marshal(struct {
-		GatewayURL  string   `json:"gateway_url"`
-		BannedWords []string `json:"banned_words"`
-		CustomWords []string `json:"custom_words"`
-		DryRun      bool     `json:"dry_run"`
-		AgentType   string   `json:"agent_type"`
-		Plugins     []string `json:"plugins"`
-	}{s.cfg.GatewayURL, snap.BannedWords, snap.CustomWords, s.cfg.DryRun, s.cfg.AgentType, s.cfg.Plugins})
+		GatewayURL  string           `json:"gateway_url"`
+		BannedWords []string         `json:"banned_words"`
+		CustomWords []string         `json:"custom_words"`
+		DryRun      bool             `json:"dry_run"`
+		AgentType   string           `json:"agent_type"`
+		Plugins     []string         `json:"plugins"`
+		AgentTier   string           `json:"agent_tier"`
+		Directories []dirpol.Binding `json:"directories"`
+	}{s.cfg.GatewayURL, snap.BannedWords, snap.CustomWords, s.cfg.DryRun, s.cfg.AgentType, s.cfg.Plugins, s.cfg.AgentTier, s.cfg.Directories})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
 }
@@ -370,6 +501,7 @@ func (s *Server) loadPolicyCache() {
 	s.policyMu.Lock()
 	s.policy = snap
 	s.policySource = "cached"
+	s.dirs = append([]terminal.DirMapping(nil), snap.Directories...)
 	if fi, err := os.Stat(s.cfg.PolicyCachePath); err == nil {
 		s.policyRefreshed = fi.ModTime()
 	}
@@ -433,6 +565,7 @@ func (s *Server) refreshPolicy(token string) {
 	s.policy = snap
 	s.policySource = "gateway"
 	s.policyRefreshed = time.Now()
+	s.dirs = append([]terminal.DirMapping(nil), snap.Directories...)
 	s.policyMu.Unlock()
 	s.savePolicyCache()
 }
@@ -509,6 +642,7 @@ func (s *Server) sendHeartbeat() error {
 		GuardApplied: true,
 		OS:           runtime.GOOS,
 		Offline:      s.offlineSummary(),
+		DirReads:     s.dirReadsSnapshot(),
 	}
 	body, err := json.Marshal(hb)
 	if err != nil {
@@ -531,12 +665,66 @@ func (s *Server) sendHeartbeat() error {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		return fmt.Errorf("heartbeat: gateway returned %d", resp.StatusCode)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	// The response carries the server-authoritative tier (backlog
+	// F42): the heartbeat is where the sidecar learns whether its
+	// token is still managed or has been downgraded, so directory
+	// decisions follow the server even if the local config is
+	// stale. A missing or unknown tier leaves the cached value.
+	var hbResp struct {
+		Tier string `json:"tier"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&hbResp)
 	s.policyMu.Lock()
 	s.offline = nil
+	s.dirReads = nil
 	s.lastHeartbeat = time.Now()
+	if hbResp.Tier == "managed" || hbResp.Tier == "byoa" {
+		s.tier = hbResp.Tier
+	}
 	s.policyMu.Unlock()
 	return nil
+}
+
+// dirReadsSnapshot copies the buffered file-read decisions for the
+// next heartbeat. The buffer is cleared only on a successful
+// heartbeat (see sendHeartbeat), so a failed heartbeat retries the
+// same decisions instead of dropping them.
+func (s *Server) dirReadsSnapshot() []terminal.DirReadEvent {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if len(s.dirReads) == 0 {
+		return nil
+	}
+	return append([]terminal.DirReadEvent(nil), s.dirReads...)
+}
+
+// effectiveTier is the tier directory decisions use: the heartbeat
+// response wins, else the local config, else byoa (fail-closed).
+func (s *Server) effectiveTier() string {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if s.tier == "managed" || s.tier == "byoa" {
+		return s.tier
+	}
+	if s.cfg.AgentTier == "managed" || s.cfg.AgentTier == "byoa" {
+		return s.cfg.AgentTier
+	}
+	return "byoa"
+}
+
+// levelMap is the folder name -> data level table from the cached
+// policy snapshot (backlog F42). Unknown level strings are skipped:
+// a corrupt snapshot entry must not become an enforced level.
+func (s *Server) levelMap() map[string]store.DataLevel {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	m := make(map[string]store.DataLevel, len(s.dirs))
+	for _, d := range s.dirs {
+		if lvl, ok := store.ParseDataLevel(d.Level); ok {
+			m[d.Name] = lvl
+		}
+	}
+	return m
 }
 
 // Handler returns the daemon's HTTP handler.
@@ -550,7 +738,199 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("POST /v1/files/read", s.handleFileRead)
 	return mux
+}
+
+// maxDirReadBytes caps a managed file read (backlog F42, slice 1):
+// the proxy is for documents an agent works with, not bulk export.
+// A larger file is refused outright rather than truncated silently.
+const maxDirReadBytes = 1 << 20
+
+// handleFileRead is the managed file-read proxy (backlog F42):
+// POST /v1/files/read {"path": "..."} enforces the directory x
+// tier policy. Allow returns the raw file (text files as-is;
+// .docx/.pdf as F18-extracted text, flagged "extracted", 1 MiB
+// cap on what the agent receives); summary returns an extractive
+// summary with PII desensitized, and for .md/.docx/.pdf a section
+// + page citation for the excerpt; deny refuses. Banned words
+// block even an allowed read — registration never exempts content
+// from DLP. Every decision is recorded locally and reported
+// through the next heartbeat, so reads are audited server-side
+// without the file name or content ever leaving the machine.
+//
+// The endpoint is loopback-only (the daemon binds 127.0.0.1), so
+// the caller is a local process; the tier is the terminal's tier
+// (heartbeat response, else local config), not something the
+// caller asserts. A bearer token, when presented, is borrowed to
+// keep the policy snapshot fresh, exactly like the chat path.
+func (s *Server) handleFileRead(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil || in.Path == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "path is required")
+		return
+	}
+	if token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); token != "" {
+		s.noteToken(token)
+		s.maybeRefreshPolicy(token)
+	}
+	resolved, err := dirpol.Resolve(in.Path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusNotFound, "dir_read_not_found", "file not found")
+		} else {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid path")
+		}
+		return
+	}
+	oc := dirpol.Evaluate(resolved, store.Tier(s.effectiveTier()), s.cfg.Directories, s.levelMap())
+	// The audit unit is the directory, never the file name: the
+	// bound local directory for registered reads, the parent
+	// directory for unregistered ones.
+	auditDir := filepath.Dir(resolved)
+	if b := dirpol.LookupBinding(resolved, s.cfg.Directories); b != nil {
+		auditDir = filepath.Clean(b.Path)
+	}
+	if oc.Decision == dirpol.DecisionDeny {
+		s.recordDir(oc, auditDir)
+		writeErr(w, http.StatusForbidden, "dir_read_denied",
+			"directory access denied for this agent tier ("+oc.Reason+")")
+		return
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "dir_read_not_found", "file not found")
+		return
+	}
+	if info.IsDir() {
+		writeErr(w, http.StatusBadRequest, "bad_request", "path is a directory")
+		return
+	}
+	if info.Size() > maxDirReadBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "dir_read_too_large", "file exceeds the 1 MiB managed-read cap")
+		return
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "dir_read_not_found", "file not found")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(resolved))
+	// Format-aware extraction (backlog F42, slice 2): the F18
+	// extractors turn .docx/.pdf bytes into readable text, and
+	// give .md/.docx/.pdf summaries a section + page citation.
+	// Text files keep their raw bytes; .xlsx and other binaries
+	// stay unreadable through this path. A .md file whose
+	// extraction fails is still readable as raw text — only the
+	// citation is lost — while a binary that cannot be extracted
+	// stays unreadable.
+	var text string
+	var refSection string
+	var refPage int
+	extracted := false
+	needExtract := ext == ".docx" || ext == ".pdf" ||
+		(ext == ".md" && oc.Decision == dirpol.DecisionSummary)
+	if needExtract {
+		t, sec, pg, err := folderkb.Extract(resolved, data)
+		if err != nil {
+			if ext == ".md" && utf8.Valid(data) {
+				text = string(data)
+			} else {
+				writeErr(w, http.StatusUnsupportedMediaType, "dir_read_not_text", "only UTF-8 text files are readable through the managed path")
+				return
+			}
+		} else {
+			text, refSection, refPage, extracted = t, sec, pg, true
+		}
+	} else if !utf8.Valid(data) {
+		writeErr(w, http.StatusUnsupportedMediaType, "dir_read_not_text", "only UTF-8 text files are readable through the managed path")
+		return
+	} else {
+		text = string(data)
+	}
+	// Extracted text can expand past the raw-byte cap (zip
+	// compression): the same 1 MiB ceiling applies to what the
+	// agent actually receives — refused outright, never silently
+	// truncated.
+	if extracted && len(text) > maxDirReadBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "dir_read_too_large", "file exceeds the 1 MiB managed-read cap")
+		return
+	}
+	findings := s.detector().Scan(text)
+	for _, f := range findings {
+		if f.Category == guard.CatBanned {
+			denied := dirpol.Outcome{Decision: dirpol.DecisionDeny, Level: oc.Level,
+				Registered: oc.Registered, Folder: oc.Folder, Reason: "banned_content"}
+			s.recordDir(denied, auditDir)
+			writeErr(w, http.StatusForbidden, "dir_read_blocked",
+				"file blocked by local privacy policy (banned content)")
+			return
+		}
+	}
+	s.recordDir(oc, auditDir)
+	if oc.Decision == dirpol.DecisionSummary {
+		summary := dirpol.Summary(text, 0)
+		// The summary is a derived text the agent will likely
+		// forward, so PII/custom findings in it are desensitized
+		// (placeholders, no restore — the agent never sees the
+		// raw values through this path). A format-aware summary
+		// carries the section + page it opens in, so the agent
+		// can cite the excerpt (file + section + page).
+		sumFindings := s.detector().Scan(summary)
+		if len(sumFindings) > 0 {
+			red := guard.NewRedactor()
+			summary = red.Redact(summary, sumFindings)
+		}
+		resp := map[string]any{
+			"path": in.Path, "decision": "summary", "level": oc.Level.String(),
+			"registered": oc.Registered, "folder": oc.Folder, "summary": summary}
+		if extracted {
+			resp["ref"] = map[string]any{"section": refSection, "page": refPage}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp := map[string]any{
+		"path": in.Path, "decision": "allow", "level": oc.Level.String(),
+		"registered": oc.Registered, "folder": oc.Folder, "content": text}
+	if extracted {
+		// The agent received extracted text, not raw bytes.
+		resp["extracted"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// recordDir records one managed file-read decision: local counters
+// and the recent-decisions list (categories only — the reason code
+// is the only detail kept), plus the heartbeat backfill buffer.
+// The buffer holds at most 100 decisions; older ones are dropped
+// first, so a long gateway outage cannot grow it without bound.
+func (s *Server) recordDir(oc dirpol.Outcome, auditDir string) {
+	s.mu.Lock()
+	s.counters.DirReads++
+	switch oc.Decision {
+	case dirpol.DecisionDeny:
+		s.counters.DirDenied++
+	case dirpol.DecisionSummary:
+		s.counters.DirSummaries++
+	}
+	d := Decision{Time: time.Now(), Decision: "dir_" + string(oc.Decision),
+		DataLevel: oc.Level.String(), Categories: []string{"dir:" + oc.Reason}}
+	s.recent = append([]Decision{d}, s.recent...)
+	if len(s.recent) > maxRecentDecisions {
+		s.recent = s.recent[:maxRecentDecisions]
+	}
+	s.mu.Unlock()
+	s.policyMu.Lock()
+	s.dirReads = append(s.dirReads, terminal.DirReadEvent{
+		Dir: auditDir, Level: oc.Level.String(), Decision: string(oc.Decision),
+		Registered: oc.Registered, At: time.Now()})
+	if len(s.dirReads) > 100 {
+		s.dirReads = s.dirReads[len(s.dirReads)-100:]
+	}
+	s.policyMu.Unlock()
 }
 
 // Status snapshots the daemon state. No mapping, token or matched
@@ -563,6 +943,16 @@ func (s *Server) Status() Status {
 	lastHeartbeat := s.lastHeartbeat
 	offlineBuffered := len(s.offline)
 	heartbeatEnabled := s.heartbeatEvery > 0
+	// Effective tier, inlined here because effectiveTier() takes
+	// policyMu and this block already holds it.
+	tier := s.tier
+	if tier != "managed" && tier != "byoa" {
+		tier = s.cfg.AgentTier
+		if tier != "managed" && tier != "byoa" {
+			tier = "byoa"
+		}
+	}
+	dirBindings := len(s.cfg.Directories)
 	s.policyMu.Unlock()
 
 	s.mu.Lock()
@@ -588,12 +978,17 @@ func (s *Server) Status() Status {
 			FindingsByKind:     kinds,
 			OfflineBlocked:     s.counters.OfflineBlocked,
 			OfflineUnreachable: s.counters.OfflineUnreachable,
+			DirReads:           s.counters.DirReads,
+			DirDenied:          s.counters.DirDenied,
+			DirSummaries:       s.counters.DirSummaries,
 		},
 		Recent:           recent,
 		PolicyVersion:    policyVersion,
 		PolicySource:     policySource,
 		HeartbeatEnabled: heartbeatEnabled,
 		OfflineBuffered:  offlineBuffered,
+		Tier:             tier,
+		DirBindings:      dirBindings,
 	}
 	if !policyRefreshed.IsZero() {
 		t := policyRefreshed

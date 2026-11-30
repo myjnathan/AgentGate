@@ -40,6 +40,7 @@ func main() {
 	banned := flag.String("banned-words", "", "comma-separated banned words (env AGENTGATE_GUARD_BANNED_WORDS)")
 	custom := flag.String("custom-words", "", "comma-separated custom sensitive words (env AGENTGATE_GUARD_CUSTOM_WORDS)")
 	agentType := flag.String("agent-type", "", "agent type reported in heartbeats (env AGENTGATE_GUARD_AGENT_TYPE)")
+	agentTier := flag.String("agent-tier", "", "agent tier for directory access: managed|byoa, empty = byoa (env AGENTGATE_GUARD_AGENT_TIER)")
 	plugins := flag.String("plugins", "", "comma-separated installed plugins reported in heartbeats (env AGENTGATE_GUARD_PLUGINS)")
 	heartbeatSecs := flag.Int("heartbeat-seconds", 0, "terminal heartbeat interval in seconds, 0 = default 60, negative disables (env AGENTGATE_GUARD_HEARTBEAT_SECONDS)")
 	policyCache := flag.String("policy-cache", "", "path of the cached server policy file (env AGENTGATE_GUARD_POLICY_CACHE)")
@@ -85,6 +86,9 @@ func main() {
 	if v := os.Getenv("AGENTGATE_GUARD_AGENT_TYPE"); v != "" {
 		cfg.AgentType = v
 	}
+	if v := os.Getenv("AGENTGATE_GUARD_AGENT_TIER"); v != "" {
+		cfg.AgentTier = v
+	}
 	if v := os.Getenv("AGENTGATE_GUARD_PLUGINS"); v != "" {
 		cfg.Plugins = splitList(v)
 	}
@@ -123,6 +127,9 @@ func main() {
 	}
 	if *agentType != "" {
 		cfg.AgentType = *agentType
+	}
+	if *agentTier != "" {
+		cfg.AgentTier = *agentTier
 	}
 	if *plugins != "" {
 		cfg.Plugins = splitList(*plugins)

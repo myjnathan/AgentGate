@@ -44,6 +44,21 @@ type reportShape struct {
 	Exceptions struct {
 		Requested int64 `json:"requested"`
 	} `json:"exceptions"`
+	DirReads struct {
+		Total        int64 `json:"total"`
+		Allowed      int64 `json:"allowed"`
+		Summary      int64 `json:"summary"`
+		Denied       int64 `json:"denied"`
+		Unregistered int64 `json:"unregistered"`
+		ByLevel      []struct {
+			Key   string `json:"key"`
+			Count int64  `json:"count"`
+		} `json:"by_level"`
+		ByDir []struct {
+			Key   string `json:"key"`
+			Count int64  `json:"count"`
+		} `json:"by_dir"`
+	} `json:"dir_reads"`
 	Note string `json:"note"`
 }
 
@@ -149,6 +164,16 @@ func TestReportsFlow(t *testing.T) {
 		Detail: map[string]string{"findings": "banned_word"}})
 	al.Append(audit.Event{Kind: "exception", Action: "exception_requested", Actor: "lixiaofeng", ActorID: lixID, Decision: "allow"})
 	al.Append(audit.Event{Kind: "auth", Action: "login", Actor: "lixiaofeng", ActorID: lixID, Decision: "allow"})
+	// F42: managed file reads land in the report's dir_reads section.
+	al.Append(audit.Event{Kind: "terminal", Action: "terminal_dir_read", Actor: "lixiaofeng", ActorID: lixID,
+		AgentType: "dsh", Decision: "allow",
+		Detail: map[string]string{"dir": "机密资料", "level": "confidential", "decision": "allow", "registered": "true"}})
+	al.Append(audit.Event{Kind: "terminal", Action: "terminal_dir_read", Actor: "lixiaofeng", ActorID: lixID,
+		AgentType: "dsh", Decision: "allow",
+		Detail: map[string]string{"dir": "机密资料", "level": "confidential", "decision": "summary", "registered": "true"}})
+	al.Append(audit.Event{Kind: "terminal", Action: "terminal_dir_read_denied", Actor: "lixiaofeng", ActorID: lixID,
+		AgentType: "dsh", Decision: "block",
+		Detail: map[string]string{"dir": "机密资料", "level": "secret", "decision": "deny", "registered": "true"}})
 
 	// Auth gating first: anonymous 401, employee 403.
 	if code, _ := call("GET", "/api/reports", "", nil); code != 401 {
@@ -172,8 +197,8 @@ func TestReportsFlow(t *testing.T) {
 		}
 	}
 
-	// Generate this week's report. Events in window: 2 logins + 6
-	// seeded = 8; the report_generated event itself lands after.
+	// Generate this week's report. Events in window: 2 logins + 9
+	// seeded = 11; the report_generated event itself lands after.
 	code, raw := call("POST", "/api/reports", adminSess, map[string]any{"period": "weekly"})
 	if code != 201 {
 		t.Fatalf("generate report: got %d (%s), want 201", code, raw)
@@ -199,8 +224,22 @@ func TestReportsFlow(t *testing.T) {
 	if rep.Desensitised != 1 {
 		t.Fatalf("desensitised = %d, want 1", rep.Desensitised)
 	}
-	if rep.Audit.EventsInWindow != 8 {
-		t.Fatalf("events_in_window = %d, want 8", rep.Audit.EventsInWindow)
+	if rep.Audit.EventsInWindow != 11 {
+		t.Fatalf("events_in_window = %d, want 11", rep.Audit.EventsInWindow)
+	}
+	if rep.DirReads.Total != 3 || rep.DirReads.Allowed != 1 || rep.DirReads.Summary != 1 ||
+		rep.DirReads.Denied != 1 || rep.DirReads.Unregistered != 0 {
+		t.Fatalf("dir_reads = %+v, want total/allowed/summary/denied/unregistered = 3/1/1/1/0", rep.DirReads)
+	}
+	byLevel := map[string]int64{}
+	for _, c := range rep.DirReads.ByLevel {
+		byLevel[c.Key] = c.Count
+	}
+	if byLevel["confidential"] != 2 || byLevel["secret"] != 1 {
+		t.Fatalf("dir_reads by_level = %v, want confidential 2 / secret 1", byLevel)
+	}
+	if len(rep.DirReads.ByDir) != 1 || rep.DirReads.ByDir[0].Key != "机密资料" || rep.DirReads.ByDir[0].Count != 3 {
+		t.Fatalf("dir_reads by_dir = %+v, want 机密资料 x3", rep.DirReads.ByDir)
 	}
 	if !rep.Audit.ChainValid {
 		t.Fatal("chain_valid must be true for the test log")

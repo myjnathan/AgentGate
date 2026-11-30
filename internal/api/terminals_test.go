@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -524,5 +526,143 @@ func TestTerminalHeartbeatPluginAction(t *testing.T) {
 	}
 	if !auditActions()["terminal_plugin_unknown"] {
 		t.Errorf("want terminal_plugin_unknown audited")
+	}
+}
+
+func TestTerminalHeartbeatDirReads(t *testing.T) {
+	srv, _, adminSess, empSess := setupTokensAPI(t)
+
+	call := func(method, path, auth string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	mintToken := func(agent, tier string) string {
+		t.Helper()
+		_, start := call("POST", "/api/setup/device/start", "", map[string]any{"agent_type": agent, "tier": tier})
+		code, _ := start["code"].(string)
+		secret, _ := start["secret"].(string)
+		if code == "" || secret == "" {
+			t.Fatalf("device start failed: %v", start)
+		}
+		if s, _ := call("POST", "/api/device/approve", empSess, map[string]any{"code": code, "device_name": "test"}); s != 200 {
+			t.Fatalf("device approve: got %d", s)
+		}
+		_, poll := call("POST", "/api/setup/device/poll", "", map[string]any{"code": code, "secret": secret})
+		tok, _ := poll["token"].(string)
+		if tok == "" {
+			t.Fatalf("device poll returned no token: %v", poll)
+		}
+		return tok
+	}
+
+	// Register a confidential folder: the policy snapshot must
+	// carry it — the same registry F18 indexes, so directory
+	// access and the knowledge base cannot disagree on a level.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.md"), []byte("# 制度\n内容。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := call("POST", "/api/kb/folders", adminSess,
+		map[string]any{"name": "测试机密文件夹", "path": dir, "level": "confidential"}); code != 201 {
+		t.Fatalf("register folder: got %d", code)
+	}
+	code, pol := call("GET", "/api/sidecar/policy", empSess, nil)
+	if code != 200 {
+		t.Fatalf("policy: got %d %v", code, pol)
+	}
+	dirs, _ := pol["directories"].([]any)
+	found := false
+	for _, d := range dirs {
+		m, _ := d.(map[string]any)
+		if m["name"] == "测试机密文件夹" && m["level"] == "confidential" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("policy directories must carry the folder: %v", dirs)
+	}
+
+	tok := mintToken("dsh", "byoa")
+	hash := strings.Repeat("ab", 32)
+	reads := []any{
+		map[string]any{"dir": "/srv/secret", "level": "secret", "decision": "deny", "registered": true},
+		map[string]any{"dir": "/srv/conf", "level": "confidential", "decision": "summary", "registered": true},
+		map[string]any{"dir": "/tmp", "level": "public", "decision": "allow", "registered": false},
+	}
+	code, out := call("POST", "/api/terminals/heartbeat", tok, map[string]any{
+		"version": "0.1.0", "config_hash": hash,
+		"plugins": []string{}, "guard_applied": true, "os": "linux",
+		"dir_reads": reads})
+	if code != 200 {
+		t.Fatalf("heartbeat with dir reads: got %d %v", code, out)
+	}
+	// The heartbeat response echoes the token's tier: this is how
+	// the sidecar learns its server-authoritative tier (F42).
+	if out["tier"] != "byoa" {
+		t.Fatalf("heartbeat tier: got %v, want byoa", out["tier"])
+	}
+
+	// Audit: the denial is its own action; allows and summaries
+	// share terminal_dir_read. Detail carries dir/level/decision
+	// only — never a file name or content.
+	code, auditOut := call("GET", "/api/audit?kind=terminal", adminSess, nil)
+	if code != 200 {
+		t.Fatalf("audit query: got %d", code)
+	}
+	events, _ := auditOut["events"].([]any)
+	var denied, read int
+	for _, e := range events {
+		m, _ := e.(map[string]any)
+		switch m["action"] {
+		case "terminal_dir_read_denied":
+			denied++
+			det, _ := m["detail"].(map[string]any)
+			if det["dir"] != "/srv/secret" || det["level"] != "secret" ||
+				det["decision"] != "deny" || det["registered"] != "true" {
+				t.Errorf("denied detail: %v", det)
+			}
+		case "terminal_dir_read":
+			read++
+		}
+	}
+	if denied != 1 || read != 2 {
+		t.Fatalf("want 1 denied + 2 reads audited, got %d + %d", denied, read)
+	}
+
+	// Validation: too many reads, bad level, bad decision.
+	many := make([]any, 101)
+	for i := range many {
+		many[i] = map[string]any{"dir": "/tmp", "level": "public", "decision": "allow"}
+	}
+	base := map[string]any{"version": "0.1.0", "config_hash": hash, "dir_reads": many}
+	if code, _ := call("POST", "/api/terminals/heartbeat", tok, base); code != 400 {
+		t.Fatalf("101 dir reads: want 400, got %d", code)
+	}
+	base["dir_reads"] = []any{map[string]any{"dir": "/tmp", "level": "bogus", "decision": "allow"}}
+	if code, _ := call("POST", "/api/terminals/heartbeat", tok, base); code != 400 {
+		t.Fatalf("bad dir level: want 400, got %d", code)
+	}
+	base["dir_reads"] = []any{map[string]any{"dir": "/tmp", "level": "public", "decision": "maybe"}}
+	if code, _ := call("POST", "/api/terminals/heartbeat", tok, base); code != 400 {
+		t.Fatalf("bad dir decision: want 400, got %d", code)
 	}
 }

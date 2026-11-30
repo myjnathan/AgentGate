@@ -69,6 +69,53 @@ func parseDocument(src *store.KBFolderSource, rel string, b []byte) (*Document, 
 	return doc, nil
 }
 
+// Extract returns the plain text of one supported file, plus the
+// title and start page of the section the text opens in — the
+// citation a summary-only answer points at (file + section +
+// page, the same reference the index uses). It is the standalone
+// entry point to the F18 extractors for callers that need text
+// without indexing anything (F42's managed read proxy): nothing
+// is registered, cached or persisted, and the caller still
+// enforces its own level gate before serving the text.
+//
+// The reference names the section holding the document's first
+// non-empty line: the first heading section when the document
+// opens in one, the document title (page 1) when it opens in a
+// preface before the first heading. Heading-less multi-page
+// documents cite their per-page ("第 N 页") sections, so the
+// citation stays page-precise.
+func Extract(name string, b []byte) (text, section string, page int, err error) {
+	doc, err := parseDocument(&store.KBFolderSource{}, name, b)
+	if err != nil {
+		return "", "", 0, err
+	}
+	secs := doc.sections
+	if len(secs) == 0 {
+		return "", "", 0, fmt.Errorf("no content extracted from %q", name)
+	}
+	text = secs[0].Text
+	section, page = doc.Title, 1
+	if first := firstLine(text); first != "" {
+		for _, s := range secs[1:] {
+			if firstLine(s.Text) == first {
+				section, page = s.Title, s.StartPage
+				break
+			}
+		}
+	}
+	return text, section, page, nil
+}
+
+// firstLine is the first non-empty line of a text, trimmed.
+func firstLine(text string) string {
+	for _, ln := range strings.Split(text, "\n") {
+		if strings.TrimSpace(ln) != "" {
+			return strings.TrimSpace(ln)
+		}
+	}
+	return ""
+}
+
 // ---- assembly: blocks -> pages, tree, sections ----
 
 type headingInfo struct {

@@ -386,7 +386,7 @@
 
     <!-- reports -->
     <section class="page" id="page-reports">
-      <div class="pageHead"><div><h1 data-i18n="reportsTitle">合规报表</h1><p class="desc" data-i18n="reportsDesc">按周 / 月生成周期报表：调用量与 Token、拦截与脱敏统计、Top 风险事件、渠道健康、令牌与终端概况。报表只含统计与元数据，不含敏感原文。</p></div>
+      <div class="pageHead"><div><h1 data-i18n="reportsTitle">合规报表</h1><p class="desc" data-i18n="reportsDesc">按周 / 月生成周期报表：调用量与 Token、拦截与脱敏统计、Top 风险事件、渠道健康、令牌与终端概况、目录读取。报表只含统计与元数据，不含敏感原文。</p></div>
       <div class="pageActions"><button class="btn ghost" onclick="loadReports()" data-i18n="refresh">刷新</button></div></div>
       <div class="card"><h3 data-i18n="repGen">生成报表</h3>
         <div class="formGrid">
@@ -733,7 +733,8 @@
         <div id="semCov" class="muted">—</div>
       </div>
       <div class="card"><h3 data-i18n="folderList">已索引文件夹</h3>
-        <div class="tableWrap"><table id="folders"><thead><tr><th data-i18n="name">名称</th><th data-i18n="department">部门</th><th data-i18n="path">路径</th><th data-i18n="maxLevel">数据等级</th><th data-i18n="docs">文档</th><th data-i18n="lastScan">最近扫描</th><th></th></tr></thead><tbody></tbody></table></div>
+        <div class="tableWrap"><table id="folders"><thead><tr><th data-i18n="name">名称</th><th data-i18n="department">部门</th><th data-i18n="path">路径</th><th data-i18n="maxLevel">数据等级</th><th data-i18n="dirAccess">目录访问</th><th data-i18n="docs">文档</th><th data-i18n="lastScan">最近扫描</th><th></th></tr></thead><tbody></tbody></table></div>
+        <p class="hint" style="margin-top:10px" data-i18n="dirAccessHint">同一份文件夹密级映射同时管目录读取：受管级可读原文至机密级、绝密仅摘要；自带级可读原文至内部级、机密仅摘要、绝密拒绝；未登记目录按公开级处理并审计。详见 docs/dir-access-policy.md。</p>
       </div>
     </section>
 
@@ -920,9 +921,9 @@ const I18N = {
     otelTitle:"OpenTelemetry 导出",otelHint:"网关与 MCP 调用产生脱敏的 trace 与指标（OTLP/HTTP JSON），默认关闭；设置 OTEL_EXPORTER_OTLP_ENDPOINT（如 http://localhost:4318）后导出到 Jaeger / Tempo / Phoenix 等后端。Span 只含模型、渠道、密级、处置、Token 数等元数据，绝不含提示词、工具参数或模型回复。",
     auditTitle:"审计日志",auditDesc:"全量事件以哈希链追加写入，任何篡改都会使链校验失败；可导出 NDJSON 或按保留期归档。",exportBtn:"导出 NDJSON",archiveBtn:"归档 180 天前",
     exportHint:"导出文件可直接喂给 jq / SIEM，响应头附带哈希链校验结果；归档把超过保留期（默认 180 天）的事件移入 gzip 压缩包并留校验锚点。",
-    reportsTitle:"合规报表",reportsDesc:"按周 / 月生成周期报表：调用量与 Token、拦截与脱敏统计、Top 风险事件、渠道健康、令牌与终端概况。报表只含统计与元数据，不含敏感原文。",
+    reportsTitle:"合规报表",reportsDesc:"按周 / 月生成周期报表：调用量与 Token、拦截与脱敏统计、Top 风险事件、渠道健康、令牌与终端概况、目录读取。报表只含统计与元数据，不含敏感原文。",
     repGen:"生成报表",repPeriod:"周期",repWeekly:"按周",repMonthly:"按月",repDate:"所属日期（该日期所在的周 / 月）",repGenerateBtn:"生成",repList:"已生成报表",repPreview:"预览",repExport:"导出 CSV",repDelete:"删除",
-    repGenerated:"生成时间",repGeneratedBy:"生成人",repUsage:"用量总计",repTopRisk:"Top 风险事件",repChannels:"渠道健康",repTokens:"令牌概况",repTerminals:"终端概况",repExceptions:"例外审批",repAudit:"审计范围",
+    repGenerated:"生成时间",repGeneratedBy:"生成人",repUsage:"用量总计",repTopRisk:"Top 风险事件",repChannels:"渠道健康",repTokens:"令牌概况",repTerminals:"终端概况",repExceptions:"例外审批",repDirReads:"目录读取",repDirReadsByLevel:"目录读取按密级",repDirReadsByDir:"目录读取按目录",repDirReadsDenied:"拒绝按目录",repAudit:"审计范围",
     repDesensitised:"已脱敏调用",repDryRun:"DryRun 观察调用",repReason:"原因 / 类别",repCount:"次数",repKey:"项目",
     reportsHint:"周报表覆盖周一 00:00（UTC）至下周一，月报表覆盖自然月（UTC）；同一周期可重复生成，每次生成都会冻结一份快照。最多保留 52 份报表（一年周报量），超出时最旧的自动删除。报表是审计证据，不是合规认证。",
     time:"时间",actor:"操作者",action:"动作",level:"等级",decision:"处置",
@@ -944,6 +945,7 @@ const I18N = {
     autoRouteTitle:"智能路由",autoRouteDesc:"客户端请求 model=auto 时，网关按请求复杂度在简单（便宜）与复杂（强）两个模型组之间选路；分级约束永远优先，复杂度只在合规渠道集合内做成本优化。",autoRoutePolicy:"路由策略",autoRouteEnabled:"启用智能路由",autoRouteThreshold:"样本相似度阈值（0–1）",autoRouteSimpleGroup:"简单模型组（便宜，逗号分隔）",autoRouteComplexGroup:"复杂模型组（强，逗号分隔）",autoRouteSamples:"复杂度样本库",autoRouteTier:"层级",autoRouteSampleText:"样本内容",autoRouteHint:"先按样本匹配判定复杂度（样本未命中时按长度 / 轮次 / 工具调用规则兜底）；每组按顺序选第一个有合规渠道的模型，某层无合规渠道时回落到另一层，判定（层级、来源、置信度、回落）写入审计。关闭后 model=auto 不再可用。",
     foldersTitle:"文件夹知识库",foldersDesc:"指定共享文件夹即自动索引，按文件夹映射密级；Agent 按「目录 → 章节树 → 原文」渐进式取用。",addFolder:"添加文件夹",folderList:"已索引文件夹",path:"路径",docs:"文档",lastScan:"最近扫描",
     foldersHint:"支持 .md / .txt / .docx / .pdf，增量更新只索引变化文件；引用精确到文件 + 章节 + 页码。摘要为抽取式（章节首句），不经过模型，不产生泄漏通道。",
+    dirAccess:"目录访问",dirAllow:"可读原文",dirSummary:"仅摘要",dirDeny:"拒绝",dirManaged:"受管",dirByoa:"自带",dirAccessHint:"同一份文件夹密级映射同时管目录读取：受管级可读原文至机密级、绝密仅摘要；自带级可读原文至内部级、机密仅摘要、绝密拒绝；未登记目录按公开级处理并审计。详见 docs/dir-access-policy.md。",
     department:"部门",semTitle:"语义索引（FRAS）",semDesc:"每份文档的每个章节一行语义条目（职责 / 关联 / 适用范围 / 硬约束）加标签坐标（部门 / 类型 / 重要度），作为目录层供 Agent 判断相关性；每条带原文回指（文件 + 章节 + 页码）。默认抽取式生成，绝密文档只登记标题。",semRegen:"生成语义索引",semDocs:"篇文档",semSections:"个章节",semStale:"篇过期",
     skillsTitle:"技能（Skills）",skillsDesc:"SKILL.md 技能包的提交、审核与发布；发布后员工的 Agent 可按部门范围取用。",submitSkill:"提交技能",skillList:"技能列表",version:"版本",status:"状态",scope:"范围",updated:"更新",submitBtn:"提交审核",
     promptsTitle:"Prompt 模板库",promptsDesc:"模板走提交 → 审核 → 发布：新版本只追加不改旧版，发布后才对 Agent 可见；回滚即重新发布旧版本。",addPrompt:"添加模板",promptList:"模板列表",desc2:"描述",minTier:"最低等级",versions:"版本",
@@ -975,9 +977,9 @@ const I18N = {
     otelTitle:"OpenTelemetry export",otelHint:"Gateway and MCP calls produce desensitized traces and metrics (OTLP/HTTP JSON), off by default; set OTEL_EXPORTER_OTLP_ENDPOINT (e.g. http://localhost:4318) to export to Jaeger / Tempo / Phoenix. Spans carry only metadata (model, channel, data level, decision, token counts) — never prompts, tool arguments or model replies.",
     auditTitle:"Audit log",auditDesc:"All events are appended to a hash chain; any tampering breaks verification. Export NDJSON or archive by retention.",exportBtn:"Export NDJSON",archiveBtn:"Archive older than 180d",
     exportHint:"Feed the export to jq / your SIEM; response headers carry the chain check. Archiving moves events older than the retention period (default 180 days) into a gzip bundle with a verification anchor.",
-    reportsTitle:"Compliance reports",reportsDesc:"Generate weekly or monthly reports: call volume and tokens, block and desensitisation counts, top risk events, channel health, token and terminal overviews. Reports contain statistics and metadata only — no sensitive originals.",
+    reportsTitle:"Compliance reports",reportsDesc:"Generate weekly or monthly reports: call volume and tokens, block and desensitisation counts, top risk events, channel health, token and terminal overviews, directory reads. Reports contain statistics and metadata only — no sensitive originals.",
     repGen:"Generate a report",repPeriod:"Period",repWeekly:"Weekly",repMonthly:"Monthly",repDate:"Date inside the period",repGenerateBtn:"Generate",repList:"Generated reports",repPreview:"Preview",repExport:"Export CSV",repDelete:"Delete",
-    repGenerated:"Generated at",repGeneratedBy:"Generated by",repUsage:"Usage totals",repTopRisk:"Top risk events",repChannels:"Channel health",repTokens:"Token overview",repTerminals:"Terminal overview",repExceptions:"Exceptions",repAudit:"Audit scope",
+    repGenerated:"Generated at",repGeneratedBy:"Generated by",repUsage:"Usage totals",repTopRisk:"Top risk events",repChannels:"Channel health",repTokens:"Token overview",repTerminals:"Terminal overview",repExceptions:"Exceptions",repDirReads:"Directory reads",repDirReadsByLevel:"Directory reads by data level",repDirReadsByDir:"Directory reads by directory",repDirReadsDenied:"Denials by directory",repAudit:"Audit scope",
     repDesensitised:"Desensitised calls",repDryRun:"Dry-run observed calls",repReason:"Reason / category",repCount:"Count",repKey:"Item",
     reportsHint:"Weekly reports cover Monday 00:00 UTC to the next Monday; monthly reports cover the calendar month (UTC). The same period can be generated repeatedly — each generation freezes a new snapshot. At most 52 reports are kept (a year of weekly reports); the oldest is dropped. A report is audit evidence, not a compliance certification.",
     time:"Time",actor:"Actor",action:"Action",level:"Level",decision:"Decision",
@@ -999,6 +1001,7 @@ const I18N = {
     autoRouteTitle:"Smart routing",autoRouteDesc:"When a client requests model=auto, the gateway routes by request complexity between a simple (cheap) and a complex (strong) model group; tiered constraints always win — complexity only optimises cost inside the compliant channel set.",autoRoutePolicy:"Routing policy",autoRouteEnabled:"Enable smart routing",autoRouteThreshold:"Sample similarity threshold (0–1)",autoRouteSimpleGroup:"Simple model group (cheap, comma-separated)",autoRouteComplexGroup:"Complex model group (strong, comma-separated)",autoRouteSamples:"Complexity sample library",autoRouteTier:"Tier",autoRouteSampleText:"Sample text",autoRouteHint:"Complexity is decided by sample matching first (length / rounds / tool-call rules decide when no sample matches); each group is tried in order and the first model with a compliant channel serves. When a tier has no compliant channel it falls back to the other tier; each decision (tier, source, confidence, fallback) is written to the audit log. When off, model=auto is unavailable.",
     foldersTitle:"Folder knowledge base",foldersDesc:"Register a shared folder and it is indexed automatically, at the folder's data level; agents drill down catalog → section tree → section text.",addFolder:"Add folder",folderList:"Indexed folders",path:"Path",docs:"Docs",lastScan:"Last scan",
     foldersHint:"Supports .md / .txt / .docx / .pdf; rescans only re-index changed files. Citations are precise to file + section + pages. Summaries are extractive (the section's opening sentence), never produced by a model, so they open no leak channel.",
+    dirAccess:"Dir access",dirAllow:"Read raw",dirSummary:"Summary only",dirDeny:"Denied",dirManaged:"Managed",dirByoa:"BYOA",dirAccessHint:"The same folder-level map governs directory reads: managed agents read raw up to confidential (secret is summary-only); BYOA agents read raw up to internal (confidential is summary-only, secret is denied); unregistered directories are treated as public and audited. See docs/dir-access-policy.md.",
     department:"Department",semTitle:"Semantic index (FRAS)",semDesc:"One FRAS entry (function / relations / applicability / hard constraints) plus tag coordinates (department / type / importance) per section, as the catalog layer agents use to judge relevance; every entry cites its source (file + section + pages). Extractive by default; secret documents register titles only.",semRegen:"Generate semantic index",semDocs:"docs",semSections:"sections",semStale:"stale",
     skillsTitle:"Skills",skillsDesc:"Submit, review and publish SKILL.md packages; published skills are available to agents within their department scope.",submitSkill:"Submit a skill",skillList:"Skills",version:"Version",status:"Status",scope:"Scope",updated:"Updated",submitBtn:"Submit for review",
     promptsTitle:"Prompt templates",promptsDesc:"Templates follow submit → review → publish: new versions only append; a version serves agents only after publishing, and rolling back means re-publishing an older version.",addPrompt:"Add template",promptList:"Templates",desc2:"Description",minTier:"Min tier",versions:"Versions",
@@ -1661,6 +1664,8 @@ async function previewReport(id){
     const r = await api("/api/reports/"+id);
     const bRows = (bs, extra) => (bs||[]).map(b=>`<tr><td>${esc(b.key)}</td><td>${fmtNum(b.calls)}</td><td>${fmtNum(b.tokens)}</td><td>${fmtNum(b.blocked)}</td><td>${fmtUSD(b.cost_usd)}</td></tr>`).join("");
     const cRows = (cs) => (cs||[]).map(c=>`<tr><td>${esc(c.key)}</td><td>${fmtNum(c.count)}</td></tr>`).join("");
+    // dir_reads is absent on reports generated before F42 slice 4.
+    const dr = r.dir_reads||{};
     const h = `<p class="muted">${esc(r.period)} · ${timeShort(r.period_start)} → ${timeShort(r.period_end)} · ${T("repGenerated")}: ${timeShort(r.generated_at)} · ${esc(r.generated_by)}</p>`
       + `<p><strong>${T("repUsage")}</strong> — ${T("calls")}: ${fmtNum(r.calls)} · Tokens: ${fmtNum(r.tokens)} · ${T("blocked")}: ${fmtNum(r.blocked)} · ${T("costUsd")}: ${fmtUSD(r.cost_usd)} · ${T("repDesensitised")}: ${fmtNum(r.desensitised)} · ${T("repDryRun")}: ${fmtNum(r.dry_run)}</p>`
       + `<p class="hint">${esc(r.note||"")}</p>`;
@@ -1671,6 +1676,10 @@ async function previewReport(id){
       + repTable(T("repTokens"), [T("repKey"),T("repCount")], [["total",r.token_overview.total],["managed",r.token_overview.managed],["byoa",r.token_overview.byoa],["attested",r.token_overview.attested],["revoked",r.token_overview.revoked],["expired",r.token_overview.expired]].map(([k,v])=>`<tr><td>${esc(k)}</td><td>${fmtNum(v)}</td></tr>`).join(""))
       + repTable(T("repTerminals"), [T("repKey"),T("repCount")], [["total",r.terminals.total],["online",r.terminals.online],["stale",r.terminals.stale],["offline",r.terminals.offline],["drifted",r.terminals.drifted]].map(([k,v])=>`<tr><td>${esc(k)}</td><td>${fmtNum(v)}</td></tr>`).join(""))
       + repTable(T("repExceptions"), [T("repKey"),T("repCount")], [["requested",r.exceptions.requested],["approved",r.exceptions.approved],["rejected",r.exceptions.rejected],["revoked",r.exceptions.revoked],["grants_used",r.exceptions.grants_used]].map(([k,v])=>`<tr><td>${esc(k)}</td><td>${fmtNum(v)}</td></tr>`).join(""))
+      + repTable(T("repDirReads"), [T("repKey"),T("repCount")], [["total",dr.total],["allowed",dr.allowed],["summary",dr.summary],["denied",dr.denied],["unregistered",dr.unregistered]].map(([k,v])=>`<tr><td>${esc(k)}</td><td>${fmtNum(v)}</td></tr>`).join(""))
+      + repTable(T("repDirReadsByLevel"), [T("repKey"),T("repCount")], cRows(dr.by_level))
+      + repTable(T("repDirReadsByDir"), [T("repKey"),T("repCount")], cRows(dr.by_dir))
+      + repTable(T("repDirReadsDenied"), [T("repKey"),T("repCount")], cRows(dr.denied_by_dir))
       + repTable(T("repAudit"), [T("repKey"),T("repCount")], [[T("repAudit"), r.audit.events_in_window],["chain_valid", r.audit.chain_valid ? "✓" : "✗"]].map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join(""));
     document.getElementById("repPreview").innerHTML = h + tables;
     document.getElementById("repPreviewCard").style.display = "block";
@@ -2134,11 +2143,18 @@ async function delAutoSample(id){
 }
 
 /* ---------- kb folders ---------- */
+function dirDecision(level, tier){
+  const rank = {public:0, internal:1, confidential:2, secret:3}[level] ?? 0;
+  const max = tier === "managed" ? 2 : 1; // raw ceiling: confidential : internal
+  if(rank <= max) return "dirAllow";
+  if(rank === max+1) return "dirSummary";
+  return "dirDeny";
+}
 async function loadFolders(){
   try{ const d = await api("/api/kb/folders");
     document.querySelector("#folders tbody").innerHTML = (d.folders||[]).map(f=>
-      `<tr><td style="font-weight:600;color:var(--ink)">${esc(f.name)}</td><td class="muted">${esc(f.department||"—")}</td><td class="muted">${esc(f.path||"")}</td><td>${pill(f.level)}</td><td>${f.docs||0}</td><td class="muted">${(f.last_scan||"").slice(0,19).replace("T"," ")}${f.last_error?(" · ✗ "+esc(f.last_error)):""}</td>`+
-      `<td style="white-space:nowrap"><button class="btn ghost small" onclick="rescanFolder('${f.id}')">${T("rescan")}</button> <button class="btn ghost small" onclick="regenSemantic('${f.id}')">${T("semRegen")}</button> <button class="btn ghost small danger" onclick="deleteFolder('${f.id}')">✕</button></td></tr>`).join("") || `<tr><td colspan="7" class="empty">${T("empty")}</td></tr>`;
+      `<tr><td style="font-weight:600;color:var(--ink)">${esc(f.name)}</td><td class="muted">${esc(f.department||"—")}</td><td class="muted">${esc(f.path||"")}</td><td>${pill(f.level)}</td><td style="white-space:nowrap"><span class="pill">${T("dirManaged")} ${T(dirDecision(f.level,"managed"))}</span> <span class="pill">${T("dirByoa")} ${T(dirDecision(f.level,"byoa"))}</span></td><td>${f.docs||0}</td><td class="muted">${(f.last_scan||"").slice(0,19).replace("T"," ")}${f.last_error?(" · ✗ "+esc(f.last_error)):""}</td>`+
+      `<td style="white-space:nowrap"><button class="btn ghost small" onclick="rescanFolder('${f.id}')">${T("rescan")}</button> <button class="btn ghost small" onclick="regenSemantic('${f.id}')">${T("semRegen")}</button> <button class="btn ghost small danger" onclick="deleteFolder('${f.id}')">✕</button></td></tr>`).join("") || `<tr><td colspan="8" class="empty">${T("empty")}</td></tr>`;
     loadSemanticCoverage();
   }catch(e){ toast(errText(e), false); }
 }

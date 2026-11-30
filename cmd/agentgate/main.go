@@ -474,7 +474,20 @@ func main() {
 	// instead of blocking on the endpoint.
 	rest.SetSidecarPolicy(func() terminal.PolicySnapshot {
 		banned, custom := gw.Words()
-		return terminal.NewPolicySnapshot(banned, custom, gw.LaunchPhase() == onboard.PhaseObserve, offlineMax)
+		snap := terminal.NewPolicySnapshot(banned, custom, gw.LaunchPhase() == onboard.PhaseObserve, offlineMax)
+		// F42: the directory table rides the same snapshot — the
+		// folder -> level registry F18 indexes, so directory
+		// access and the knowledge base can never disagree about
+		// a folder's level. Disabled folders are not distributed.
+		var dirs []terminal.DirMapping
+		st.Read(func(s *store.State) {
+			for _, src := range s.KBFolderSources {
+				if src.Enabled {
+					dirs = append(dirs, terminal.DirMapping{Name: src.Name, Level: src.Level.String()})
+				}
+			}
+		})
+		return snap.WithDirectories(dirs)
 	})
 	// Exception approval flow (backlog F24): top-secret exceptions
 	// stay closed unless the operator explicitly opts in — the

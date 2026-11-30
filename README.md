@@ -17,7 +17,7 @@
 
 - **模型门**——模型网关按数据密级选路：公开/内部走签约云，机密默认脱敏后上云（原文不出公司、响应还原），绝密只走本地小模型、无合规通道时明确拦截。自带级 Agent 发机密数据默认拦截，渠道信任类型、熔断、多密钥与配额都在这一道门里；提示词注入规则层按消息来源打标，拦下藏在工具返回里的可疑指令（详见 [docs/prompt-injection.md](docs/prompt-injection.md)）。
 - **能力门**——MCP 网关与知识库：工具按调用者身份授权（看不见即调不了），共享文件夹即知识库（按文件夹映射密级、引用精确到文件+章节+页码），技能与 Prompt 模板走提交→审核→发布，版本不可变。
-- **网络门**——端侧 ag-guard 与受管 Agent：设备码接入、Agent 证明（版本/配置哈希/插件清单不符降级并告警）、插件策略（白名单/黑名单 + 版本/哈希三元组，登录与心跳共用同一评估）、终端持续盘点与断网策略缓存；涉及企业加密文件时，只有通过准入标准的受管 Agent 能读明文，进程白名单 + 出口守卫，只准连企业网关。
+- **网络门**——端侧 ag-guard 与受管 Agent：设备码接入、Agent 证明（版本/配置哈希/插件清单不符降级并告警）、插件策略（白名单/黑名单 + 版本/哈希三元组，登录与心跳共用同一评估）、终端持续盘点与断网策略缓存；敏感目录访问按目录密级 × Agent 等级判定（允许 / 仅摘要 / 拒绝），读取经本地网关代理并随心跳审计（Word/PDF 经格式提取可读，仅摘要时附章节与页码出处；目录绑定由 ag-setup -dir 写入 guard.json，无需手改配置）；涉及企业加密文件时，只有通过准入标准的受管 Agent 能读明文，进程白名单 + 出口守卫，只准连企业网关。
 
 三道门共用同一条审计：哈希链防篡改，原文与敏感值不落日志；合规报表与告警让审计有人看。
 
@@ -45,7 +45,7 @@ AgentGate 只防**电脑内的数字数据流**：模型调用、工具调用、
 ## 文档索引
 
 - 设计蓝图 [docs/blueprint.md](docs/blueprint.md) · 企业防护设计 [docs/enterprise-protection-design.md](docs/enterprise-protection-design.md)
-- 首次开通与上线阶段 [docs/onboarding.md](docs/onboarding.md) · 交付体验 P1（导航 / 厂商预设 / 词表） [docs/delivery-p1.md](docs/delivery-p1.md) · 部署与离线包 [docs/package-distribution.md](docs/package-distribution.md) · 双机热备方案 [docs/ha-design.md](docs/ha-design.md) · 阶段三状态外置评审 [docs/ha-phase3-design.md](docs/ha-phase3-design.md) · 备份与恢复运维手册 [docs/backup.md](docs/backup.md) · 功能清单 [docs/feature-backlog.md](docs/feature-backlog.md)
+- 首次开通与上线阶段 [docs/onboarding.md](docs/onboarding.md) · 交付体验 P1（导航 / 厂商预设 / 词表） [docs/delivery-p1.md](docs/delivery-p1.md) · 部署与离线包 [docs/package-distribution.md](docs/package-distribution.md) · 双机热备方案 [docs/ha-design.md](docs/ha-design.md) · 阶段三状态外置评审 [docs/ha-phase3-design.md](docs/ha-phase3-design.md) · 备份与恢复运维手册 [docs/backup.md](docs/backup.md) · 敏感目录访问策略 [docs/dir-access-policy.md](docs/dir-access-policy.md) · 功能清单 [docs/feature-backlog.md](docs/feature-backlog.md)
 - 开发循环 [docs/development-loop.md](docs/development-loop.md) · 开发日志 [docs/DEVLOG.md](docs/DEVLOG.md)
 
 ## 许可证

@@ -24,15 +24,17 @@ import (
 // calls() still counts model calls only. Set failChat to make chat
 // requests fail at the transport level (gateway unreachable).
 type fakeGateway struct {
-	mu           sync.Mutex
-	bodies       []string
-	headers      []http.Header
-	modelsOK     bool
-	policyBanned []string
-	policyCustom []string
-	policyHits   int
-	heartbeats   []string
-	failChat     bool
+	mu            sync.Mutex
+	bodies        []string
+	headers       []http.Header
+	modelsOK      bool
+	policyBanned  []string
+	policyCustom  []string
+	policyDirs    []terminal.DirMapping
+	policyHits    int
+	heartbeats    []string
+	heartbeatTier string
+	failChat      bool
 }
 
 func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,23 +48,30 @@ func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.policyHits++
 		banned := append([]string(nil), f.policyBanned...)
 		custom := append([]string(nil), f.policyCustom...)
+		dirs := append([]terminal.DirMapping(nil), f.policyDirs...)
 		f.mu.Unlock()
-		snap := terminal.NewPolicySnapshot(banned, custom, false, "internal")
+		snap := terminal.NewPolicySnapshot(banned, custom, false, "internal").WithDirectories(dirs)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"source": "gateway", "version": snap.Version,
 			"banned_words": snap.BannedWords, "custom_words": snap.CustomWords,
-			"dry_run": snap.DryRun, "offline_max_level": snap.OfflineMaxLevel})
+			"dry_run": snap.DryRun, "offline_max_level": snap.OfflineMaxLevel,
+			"directories": snap.Directories})
 		return
 	}
 	if r.URL.Path == "/api/terminals/heartbeat" {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.heartbeats = append(f.heartbeats, string(body))
+		tier := f.heartbeatTier
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"terminal_id": "term_test", "status": "online", "drift_reasons": []string{}})
+		resp := map[string]any{
+			"terminal_id": "term_test", "status": "online", "drift_reasons": []string{}}
+		if tier != "" {
+			resp["tier"] = tier
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 	f.mu.Lock()
