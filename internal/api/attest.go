@@ -52,12 +52,15 @@ func (a *API) deviceAttest(w http.ResponseWriter, r *http.Request) {
 			agentType = dc.AgentType // the code, not the client, decides the agent type
 		}
 	})
+	detail := map[string]string{
+		"verdict": verdict.Status,
+		"reasons": strings.Join(verdict.Reasons, ","),
+	}
+	if len(verdict.Warnings) > 0 {
+		detail["warnings"] = strings.Join(verdict.Warnings, ",")
+	}
 	a.audit.Append(audit.Event{AgentType: agentType, Kind: "attestation",
-		Action: "attest_submit", Decision: decision,
-		Detail: map[string]string{
-			"verdict": verdict.Status,
-			"reasons": strings.Join(verdict.Reasons, ","),
-		}})
+		Action: "attest_submit", Decision: decision, Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{"verdict": verdict})
 }
 
@@ -94,9 +97,16 @@ func (a *API) upsertAttestationPolicy(w http.ResponseWriter, r *http.Request, u 
 		st.AttestationPolicies[p.AgentType] = &cp
 	})
 	_ = a.st.Save()
+	detail := map[string]string{"agent_type": p.AgentType, "min_version": p.MinVersion}
+	if len(p.BlockedVersions) > 0 {
+		detail["blocked_versions"] = strings.Join(p.BlockedVersions, ",")
+	}
+	if p.MinVersionDeadline != nil {
+		detail["min_version_deadline"] = p.MinVersionDeadline.Format("2006-01-02T15:04:05Z07:00")
+	}
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: p.AgentType,
 		Kind: "admin", Action: "attestation_policy_upsert", Decision: "allow",
-		Detail: map[string]string{"agent_type": p.AgentType, "min_version": p.MinVersion}})
+		Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{"policy": p})
 }
 
