@@ -87,6 +87,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/dirpol"
 	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/guard"
+	"github.com/myjnathan/agentgate/internal/shadow"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
 )
@@ -688,6 +689,13 @@ func (s *Server) sendHeartbeat() error {
 	if agentType == "" {
 		agentType = "other"
 	}
+	// F43 slice 1: the heartbeat carries this machine's shadow-AI
+	// scan (known agents found by install/state traces and running
+	// processes). The scan is best-effort — a failed process list
+	// still leaves install evidence — and it never fails the
+	// heartbeat: a scan that cannot run reports nothing.
+	home, _ := os.UserHomeDir()
+	procs, _ := shadow.ListProcesses()
 	hb := terminal.Heartbeat{
 		AgentType:    agentType,
 		Version:      Version,
@@ -699,6 +707,7 @@ func (s *Server) sendHeartbeat() error {
 		OS:           runtime.GOOS,
 		Offline:      s.offlineSummary(),
 		DirReads:     s.dirReadsSnapshot(),
+		Shadow:       shadow.Scan(shadow.OSFilesystem(), home, runtime.GOOS, procs, shadow.DefaultSignatures()),
 	}
 	body, err := json.Marshal(hb)
 	if err != nil {

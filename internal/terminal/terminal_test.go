@@ -1,11 +1,13 @@
 package terminal_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/myjnathan/agentgate/internal/attest"
+	"github.com/myjnathan/agentgate/internal/shadow"
 	"github.com/myjnathan/agentgate/internal/terminal"
 )
 
@@ -273,5 +275,41 @@ func TestConfigBaselineHelpers(t *testing.T) {
 	badKey.Config = map[string]string{"Bad-Key": "true"}
 	if err := badKey.Validate(); err == nil {
 		t.Error("heartbeat with a bad config key must fail validation")
+	}
+}
+
+func TestHeartbeatShadowValidation(t *testing.T) {
+	hb := terminal.Heartbeat{AgentType: "dsh", Version: "1.0.0", GuardApplied: true,
+		Shadow: []shadow.DetectedAgent{{AgentID: "claude-code", Name: "Claude Code", Evidence: shadow.EvidenceInstall}}}
+	if err := hb.Validate(); err != nil {
+		t.Fatalf("heartbeat with a shadow detection must validate: %v", err)
+	}
+	badEvidence := hb
+	badEvidence.Shadow = []shadow.DetectedAgent{{AgentID: "codex", Name: "Codex", Evidence: "hearsay"}}
+	if err := badEvidence.Validate(); err == nil {
+		t.Error("heartbeat with bad shadow evidence must fail validation")
+	}
+	tooMany := hb
+	tooMany.Shadow = make([]shadow.DetectedAgent, shadow.MaxPerHeartbeat+1)
+	for i := range tooMany.Shadow {
+		tooMany.Shadow[i] = shadow.DetectedAgent{AgentID: "agent", Name: "Agent", Evidence: shadow.EvidenceInstall}
+	}
+	if err := tooMany.Validate(); err == nil {
+		t.Errorf("heartbeat with more than %d shadow detections must fail validation", shadow.MaxPerHeartbeat)
+	}
+	// A terminal record round-trips its shadow report through JSON
+	// (the store persists the record as JSON).
+	rec := &terminal.Terminal{ID: "term_x", UserID: "u1", AgentType: "dsh",
+		ShadowAgents: []shadow.DetectedAgent{{AgentID: "codex", Name: "Codex", Version: "0.5.0", Evidence: shadow.EvidenceInstallProcess}}}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back terminal.Terminal
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.ShadowAgents) != 1 || back.ShadowAgents[0].AgentID != "codex" {
+		t.Fatalf("shadow report must survive a JSON round-trip, got %+v", back.ShadowAgents)
 	}
 }

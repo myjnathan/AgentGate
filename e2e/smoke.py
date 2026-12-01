@@ -2037,6 +2037,83 @@ def main():
     acts = [e.get("action") for e in audit23.get("events", [])]
     check("F23 terminal audit trail", s == 200 and "terminal_registered" in acts and "terminal_drift" in acts and "terminal_drift_cleared" in acts and "terminal_offline_audit" in acts)
 
+    # F43 slice 1: shadow AI discovery — the heartbeat's shadow
+    # report lists unmanaged detections; the enrolled agent itself
+    # never shows up, and the first sighting is audited.
+    hb43 = dict(hb)
+    hb43["shadow_agents"] = [{"agent_id": "claude-code", "name": "Claude Code", "evidence": "install"}]
+    s, _ = call("/api/terminals/heartbeat", hb43, token=tok23)
+    s, sh43 = call("/api/shadow-agents", token=admin_tok, method="GET")
+    rows43 = sh43.get("shadow_agents", [])
+    check("F43 unmanaged detection listed",
+          s == 200 and any(r.get("agent_id") == "claude-code" and r.get("terminal_id") == term23
+                           and r.get("evidence") == "install" for r in rows43))
+    check("F43 by_agent counts the detection",
+          s == 200 and any(c.get("agent_id") == "claude-code" and c.get("count", 0) >= 1
+                           for c in sh43.get("by_agent", [])))
+    s, sh43f = call("/api/shadow-agents?agent_id=codex", token=admin_tok, method="GET")
+    check("F43 agent filter finds no codex on this terminal",
+          s == 200 and not any(r.get("terminal_id") == term23 for r in sh43f.get("shadow_agents", [])))
+    # A self-detection (the enrolled dsh agent) is managed, never listed.
+    hb43b = dict(hb)
+    hb43b["shadow_agents"] = [{"agent_id": "dsh", "name": "DSH", "evidence": "install+process"},
+                              {"agent_id": "claude-code", "name": "Claude Code", "evidence": "install"}]
+    s, _ = call("/api/terminals/heartbeat", hb43b, token=tok23)
+    s, sh43b = call("/api/shadow-agents", token=admin_tok, method="GET")
+    check("F43 self-detection stays out of the list",
+          s == 200 and not any(r.get("agent_id") == "dsh" and r.get("terminal_id") == term23
+                               for r in sh43b.get("shadow_agents", [])))
+    s, audit43 = call("/api/audit?kind=terminal", token=admin_tok)
+    acts43 = [e.get("action") for e in audit43.get("events", [])]
+    check("F43 first sighting audited", s == 200 and "shadow_agent_detected" in acts43)
+    s, _ = call("/api/shadow-agents", token=sess, method="GET")
+    check("F43 employee cannot list shadow agents", s == 403)
+
+    # F43 slice 2: false-positive marks, restore, and the first
+    # sighting alert. The claude-code row on term23 is still listed
+    # (the self-detection heartbeat above did not drop it).
+    s, dis43 = call("/api/shadow-agents/dismiss",
+                    {"terminal_id": term23, "agent_id": "claude-code", "reason": "smoke test"},
+                    token=admin_tok, method="POST")
+    check("F43 dismiss hides the row",
+          s == 200 and dis43.get("already") is False)
+    s, sh43c = call("/api/shadow-agents", token=admin_tok, method="GET")
+    dis43rows = sh43c.get("dismissed", [])
+    check("F43 dismissed row listed with live flag",
+          s == 200 and sh43c.get("shadow_agents", []) == []
+          and len(dis43rows) == 1 and dis43rows[0].get("live") is True
+          and dis43rows[0].get("by") == "admin")
+    s, dis43b = call("/api/shadow-agents/dismiss",
+                     {"terminal_id": term23, "agent_id": "claude-code"},
+                     token=admin_tok, method="POST")
+    check("F43 dismiss is idempotent", s == 200 and dis43b.get("already") is True)
+    s, _ = call("/api/shadow-agents/dismiss",
+                {"terminal_id": term23, "agent_id": "claude-code"},
+                token=sess, method="POST")
+    check("F43 employee cannot dismiss", s == 403)
+    s, res43 = call("/api/shadow-agents/restore",
+                    {"terminal_id": term23, "agent_id": "claude-code"},
+                    token=admin_tok, method="POST")
+    check("F43 restore returns the row",
+          s == 200 and res43.get("restored", {}).get("agent_id") == "claude-code")
+    s, sh43d = call("/api/shadow-agents", token=admin_tok, method="GET")
+    check("F43 restored row is listed again",
+          s == 200 and any(r.get("agent_id") == "claude-code" for r in sh43d.get("shadow_agents", []))
+          and sh43d.get("dismissed", []) == [])
+    for _ in range(100):
+        if any("shadow_agent_detected" in r.decode(errors="replace") for r in received):
+            break
+        _time.sleep(0.1)
+    shadow_alert = False
+    for raw in received:
+        try:
+            payload = json.loads(raw)
+            if payload.get("action") == "shadow_agent_detected" and payload.get("severity") == "warning":
+                shadow_alert = True
+        except Exception:
+            pass
+    check("F43 first sighting alert delivered to webhook", shadow_alert)
+
     # The live sidecar (when running) enforces the server's current
     # policy: either it refreshed it live ("gateway") or it loaded
     # the cached snapshot ("cached") — either way the version must

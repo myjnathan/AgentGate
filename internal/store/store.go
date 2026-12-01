@@ -569,6 +569,13 @@ type State struct {
 	// F23), keyed by terminal ID; one record per (user, agent
 	// type), maintained by sidecar heartbeats.
 	Terminals map[string]*terminal.Terminal `json:"terminals"`
+	// ShadowDismissals holds the admin false-positive marks on
+	// unmanaged shadow-AI detections (backlog F43 slice 2), keyed
+	// by ShadowDismissalKey (terminal ID + "/" + agent ID). A
+	// dismissed detection stays hidden from the unmanaged list
+	// until restored, even if the agent is uninstalled and later
+	// re-detected — the admin already judged this pair.
+	ShadowDismissals map[string]*ShadowDismissal `json:"shadow_dismissals,omitempty"`
 	// Exceptions holds the high-data-level call exception requests
 	// (backlog F24), keyed by exception ID; an approved record
 	// carries the hash of its one-time grant token.
@@ -606,6 +613,30 @@ type State struct {
 	// the server falls back to AGENTGATE_BACKUP_S3_* environment
 	// variables.
 	Backup *BackupConfig `json:"backup,omitempty"`
+}
+
+// ShadowDismissal records an admin marking one unmanaged
+// shadow-AI detection as a false positive (backlog F43 slice 2).
+// The snapshot fields (username, department, agent name) are
+// copied at dismissal time so the dismissed list still renders
+// if the terminal record changes; Reason is the admin's own note
+// (never a detection path or file content). By/At record who
+// judged it and when, so a later admin can review and restore.
+type ShadowDismissal struct {
+	TerminalID string    `json:"terminal_id"`
+	AgentID    string    `json:"agent_id"`
+	AgentName  string    `json:"agent_name"`
+	Username   string    `json:"username"`
+	Department string    `json:"department"`
+	By         string    `json:"by"`
+	At         time.Time `json:"at"`
+	Reason     string    `json:"reason,omitempty"`
+}
+
+// ShadowDismissalKey is the map key for ShadowDismissals: the
+// terminal the detection was seen on plus the detected agent.
+func ShadowDismissalKey(terminalID, agentID string) string {
+	return terminalID + "/" + agentID
 }
 
 // DLPWordLists is the console-managed state of the two DLP word
