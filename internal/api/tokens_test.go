@@ -21,6 +21,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/seed"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 func setupTokensAPI(t *testing.T) (*httptest.Server, *store.Store, string, string) {
@@ -43,6 +44,9 @@ func setupTokensAPI(t *testing.T) (*httptest.Server, *store.Store, string, strin
 	rest.SetFederation(federation.New(st, box))
 	rest.SetRESTAdapter(restadapter.New(st, box))
 	rest.SetFolderKB(folderkb.New(st))
+	// F41: the pending-confirmation store, shared with the MCP
+	// server in production.
+	rest.SetConfirmations(toolrisk.New(toolrisk.DefaultTTL))
 	rest.SetPackageRegistry(distrib.NewRegistry(filepath.Join(dir, "packages")))
 	// Terminal inventory (backlog F23): the test server serves the
 	// demo policy snapshot, so the sidecar policy endpoint works

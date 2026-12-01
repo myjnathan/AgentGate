@@ -19,24 +19,27 @@ import (
 	"github.com/myjnathan/agentgate/internal/audit"
 	"github.com/myjnathan/agentgate/internal/federation"
 	"github.com/myjnathan/agentgate/internal/store"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 // upstreamView is the admin-facing upstream shape: metadata only,
 // never the credential.
 type upstreamView struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	URL          string          `json:"url"`
-	HasToken     bool            `json:"has_token"`
-	MaxDataLevel store.DataLevel `json:"max_data_level"`
-	MinTier      store.Tier      `json:"min_tier"`
-	Enabled      bool            `json:"enabled"`
-	CreatedAt    time.Time       `json:"created_at"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	URL          string            `json:"url"`
+	HasToken     bool              `json:"has_token"`
+	MaxDataLevel store.DataLevel   `json:"max_data_level"`
+	MinTier      store.Tier        `json:"min_tier"`
+	ToolRisks    map[string]string `json:"tool_risks,omitempty"`
+	Enabled      bool              `json:"enabled"`
+	CreatedAt    time.Time         `json:"created_at"`
 }
 
 func toUpstreamView(up *store.UpstreamServer) upstreamView {
 	return upstreamView{ID: up.ID, Name: up.Name, URL: up.URL, HasToken: up.HasToken,
-		MaxDataLevel: up.MaxDataLevel, MinTier: up.MinTier, Enabled: up.Enabled, CreatedAt: up.CreatedAt}
+		MaxDataLevel: up.MaxDataLevel, MinTier: up.MinTier, ToolRisks: up.ToolRisks,
+		Enabled: up.Enabled, CreatedAt: up.CreatedAt}
 }
 
 // validNamespace: lowercase letters, digits and hyphens, starting
@@ -55,11 +58,12 @@ func (a *API) listUpstreams(w http.ResponseWriter, r *http.Request, u *store.Use
 
 func (a *API) createUpstream(w http.ResponseWriter, r *http.Request, u *store.User) {
 	var in struct {
-		Name         string `json:"name"`
-		URL          string `json:"url"`
-		Token        string `json:"token"`
-		MaxDataLevel string `json:"max_data_level"`
-		MinTier      string `json:"min_tier"`
+		Name         string            `json:"name"`
+		URL          string            `json:"url"`
+		Token        string            `json:"token"`
+		MaxDataLevel string            `json:"max_data_level"`
+		MinTier      string            `json:"min_tier"`
+		ToolRisks    map[string]string `json:"tool_risks"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" || in.URL == "" {
 		writeErr(w, http.StatusBadRequest, "name and url required")
@@ -89,6 +93,22 @@ func (a *API) createUpstream(w http.ResponseWriter, r *http.Request, u *store.Us
 		}
 		tier = store.Tier(in.MinTier)
 	}
+	// F41: per-tool action risks, declared by the admin (the
+	// upstream MCP protocol carries no risk); a tool with no entry
+	// defaults to write (strict) at call time. Unknown values are
+	// a 400, and the map is stored normalized.
+	toolRisks := map[string]string{}
+	for name, r := range in.ToolRisks {
+		parsed, err := toolrisk.ParseRisk(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "tool_risks["+name+"]: "+err.Error())
+			return
+		}
+		toolRisks[name] = string(parsed)
+	}
+	if len(toolRisks) == 0 {
+		toolRisks = nil
+	}
 	duplicate := false
 	a.st.Read(func(st *store.State) {
 		for _, up := range st.Upstreams {
@@ -112,7 +132,7 @@ func (a *API) createUpstream(w http.ResponseWriter, r *http.Request, u *store.Us
 	}
 	up := &store.UpstreamServer{ID: store.NewID("up"), Name: in.Name, URL: in.URL,
 		AuthTokenEnc: enc, HasToken: enc != "", MaxDataLevel: lvl, MinTier: tier,
-		Enabled: true, CreatedAt: time.Now()}
+		ToolRisks: toolRisks, Enabled: true, CreatedAt: time.Now()}
 	a.st.WithLock(func(st *store.State) { st.Upstreams[up.ID] = up })
 	_ = a.st.Save()
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, Kind: "admin", Action: "upstream_created",

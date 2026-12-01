@@ -148,3 +148,69 @@ func TestUpstreamTestEndpointLive(t *testing.T) {
 		t.Fatalf("test live upstream: status=%d out=%+v, want ok + [hr.leave_balance]", resp.StatusCode, out)
 	}
 }
+
+// F41 slice 1: per-tool action risks are declared on the upstream
+// record, validated, and shown in the list view.
+func TestUpstreamsToolRisks(t *testing.T) {
+	srv, st, adminSess, _ := setupTokensAPI(t)
+
+	call := func(method, path, sess string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if sess != "" {
+			req.Header.Set("Authorization", "Bearer "+sess)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Unknown risk value is a 400.
+	if code, _ := call("POST", "/api/mcp/upstreams", adminSess, map[string]any{
+		"name": "hr", "url": "https://hr.example.invalid/mcp",
+		"tool_risks": map[string]any{"leave_balance": "delete"}}); code != 400 {
+		t.Fatalf("bad tool risk: got %d, want 400", code)
+	}
+	code, created := call("POST", "/api/mcp/upstreams", adminSess, map[string]any{
+		"name": "hr", "url": "https://hr.example.invalid/mcp",
+		"tool_risks": map[string]any{"leave_balance": "readonly", "restart_service": "exec"}})
+	if code != 201 {
+		t.Fatalf("create upstream with tool_risks: got %d (%v), want 201", code, created)
+	}
+	id, _ := created["id"].(string)
+	var stored *store.UpstreamServer
+	st.Read(func(s *store.State) { stored = s.Upstreams[id] })
+	if stored == nil || stored.ToolRisks["leave_balance"] != "readonly" ||
+		stored.ToolRisks["restart_service"] != "exec" {
+		t.Fatalf("stored tool_risks = %v, want leave_balance=readonly restart_service=exec", stored.ToolRisks)
+	}
+	_, listed := call("GET", "/api/mcp/upstreams", adminSess, nil)
+	ups, _ := listed["upstreams"].([]any)
+	var view map[string]any
+	for _, x := range ups {
+		m, _ := x.(map[string]any)
+		if m["name"] == "hr" {
+			view = m
+		}
+	}
+	if view == nil {
+		t.Fatal("list missing the hr upstream")
+	}
+	risks, _ := view["tool_risks"].(map[string]any)
+	if risks["leave_balance"] != "readonly" || risks["restart_service"] != "exec" {
+		t.Fatalf("list tool_risks = %v, want both declared risks", risks)
+	}
+}

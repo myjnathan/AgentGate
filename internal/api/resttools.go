@@ -22,6 +22,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/audit"
 	"github.com/myjnathan/agentgate/internal/restadapter"
 	"github.com/myjnathan/agentgate/internal/store"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 // restToolView is the admin-facing REST tool shape: configuration
@@ -38,6 +39,7 @@ type restToolView struct {
 	InputSchema  json.RawMessage   `json:"input_schema"`
 	MaxDataLevel store.DataLevel   `json:"max_data_level"`
 	MinTier      store.Tier        `json:"min_tier"`
+	Risk         string            `json:"risk"`
 	Enabled      bool              `json:"enabled"`
 	CreatedAt    time.Time         `json:"created_at"`
 }
@@ -46,7 +48,7 @@ func toRESTToolView(t *store.RESTTool) restToolView {
 	return restToolView{ID: t.ID, Name: t.Name, Description: t.Description,
 		BaseURL: t.BaseURL, Method: t.Method, Path: t.Path, Headers: t.Headers,
 		HasToken: t.HasToken, InputSchema: t.InputSchema, MaxDataLevel: t.MaxDataLevel,
-		MinTier: t.MinTier, Enabled: t.Enabled, CreatedAt: t.CreatedAt}
+		MinTier: t.MinTier, Risk: t.Risk, Enabled: t.Enabled, CreatedAt: t.CreatedAt}
 }
 
 func (a *API) listRESTTools(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -71,6 +73,7 @@ func (a *API) createRESTTool(w http.ResponseWriter, r *http.Request, u *store.Us
 		InputSchema  json.RawMessage   `json:"input_schema"`
 		MaxDataLevel string            `json:"max_data_level"`
 		MinTier      string            `json:"min_tier"`
+		Risk         string            `json:"risk"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" || in.BaseURL == "" || in.Path == "" {
 		writeErr(w, http.StatusBadRequest, "name, base_url and path required")
@@ -121,6 +124,13 @@ func (a *API) createRESTTool(w http.ResponseWriter, r *http.Request, u *store.Us
 		}
 		tier = store.Tier(in.MinTier)
 	}
+	// F41: the action risk is declared at registration; an omitted
+	// value defaults to write (strict), an unknown value is a 400.
+	risk, err := toolrisk.ParseRisk(in.Risk)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	duplicate := false
 	a.st.Read(func(st *store.State) {
 		for _, t := range st.RESTTools {
@@ -145,13 +155,13 @@ func (a *API) createRESTTool(w http.ResponseWriter, r *http.Request, u *store.Us
 	tool := &store.RESTTool{ID: store.NewID("rt"), Name: in.Name, Description: in.Description,
 		BaseURL: in.BaseURL, Method: strings.ToUpper(in.Method), Path: in.Path,
 		Headers: in.Headers, AuthTokenEnc: enc, HasToken: enc != "",
-		InputSchema: in.InputSchema, MaxDataLevel: lvl, MinTier: tier,
+		InputSchema: in.InputSchema, MaxDataLevel: lvl, MinTier: tier, Risk: string(risk),
 		Enabled: true, CreatedAt: time.Now()}
 	a.st.WithLock(func(st *store.State) { st.RESTTools[tool.ID] = tool })
 	_ = a.st.Save()
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, Kind: "admin", Action: "rest_tool_created",
 		Detail: map[string]string{"tool": tool.Name, "method": tool.Method,
-			"max_data_level": lvl.String(), "min_tier": string(tier)}})
+			"max_data_level": lvl.String(), "min_tier": string(tier), "risk": string(risk)}})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": tool.ID, "has_token": tool.HasToken})
 }
 

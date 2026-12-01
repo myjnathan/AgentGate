@@ -250,16 +250,20 @@ type Webhook struct {
 // (AES-GCM, see package secretbox); it is never returned by the API.
 // MaxDataLevel caps the data level that may be sent to this upstream;
 // MinTier is the lowest token tier allowed to call its tools.
+// ToolRisks declares the F41 action risk per upstream tool name
+// (readonly / write / external / exec); a tool with no entry defaults
+// to write (strict).
 type UpstreamServer struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"` // namespace, e.g. "hr"
-	URL          string    `json:"url"`
-	AuthTokenEnc string    `json:"-"`
-	HasToken     bool      `json:"has_token"`
-	MaxDataLevel DataLevel `json:"max_data_level"`
-	MinTier      Tier      `json:"min_tier"`
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"` // namespace, e.g. "hr"
+	URL          string            `json:"url"`
+	AuthTokenEnc string            `json:"-"`
+	HasToken     bool              `json:"has_token"`
+	MaxDataLevel DataLevel         `json:"max_data_level"`
+	MinTier      Tier              `json:"min_tier"`
+	ToolRisks    map[string]string `json:"tool_risks,omitempty"`
+	Enabled      bool              `json:"enabled"`
+	CreatedAt    time.Time         `json:"created_at"`
 }
 
 // RESTTool is a registered REST endpoint exposed as an MCP tool
@@ -273,6 +277,8 @@ type UpstreamServer struct {
 // Schema (object) the arguments are validated against before any
 // request is built. MaxDataLevel caps the data level that may be sent
 // to this endpoint; MinTier is the lowest token tier allowed to call it.
+// Risk is the F41 action risk (readonly / write / external / exec);
+// an empty value predates F41 and is treated as write (strict).
 type RESTTool struct {
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
@@ -286,6 +292,7 @@ type RESTTool struct {
 	InputSchema  json.RawMessage   `json:"input_schema"`
 	MaxDataLevel DataLevel         `json:"max_data_level"`
 	MinTier      Tier              `json:"min_tier"`
+	Risk         string            `json:"risk,omitempty"`
 	Enabled      bool              `json:"enabled"`
 	CreatedAt    time.Time         `json:"created_at"`
 }

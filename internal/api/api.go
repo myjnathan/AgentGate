@@ -33,6 +33,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/semreview"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 type API struct {
@@ -74,6 +75,11 @@ type API struct {
 	// without one (tests), in which case status reports unconfigured
 	// and runs answer 503.
 	backupSvc *backup.Service
+	// confirms is the pending high-risk tool-call confirmation
+	// store (backlog F41), shared with the MCP server and wired by
+	// cmd/agentgate; nil when the API runs without one (tests), in
+	// which case the queue endpoints answer 503.
+	confirms *toolrisk.Confirmations
 	// setupCodeHash is the SHA-256 hash of the one-time first-admin
 	// setup code (backlog F34); nil when no code is live. setupMu
 	// guards it and the failed-attempt counter.
@@ -257,6 +263,17 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/exceptions/{id}/approve", a.requireAdmin(a.approveException))
 	mux.HandleFunc("POST /api/exceptions/{id}/reject", a.requireAdmin(a.rejectException))
 	mux.HandleFunc("POST /api/exceptions/{id}/revoke", a.requireAdmin(a.revokeException))
+	// Tool-risk confirmations (backlog F41): the admin queue for
+	// suspended high-risk calls; the management-UI page lands in
+	// slice 2. The /mine endpoints are the employee channel: the
+	// caller decides only their own token's (or their own actor's)
+	// pending records, via the agent token or a web session.
+	mux.HandleFunc("GET /api/tool-confirmations", a.requireAdmin(a.listConfirmations))
+	mux.HandleFunc("POST /api/tool-confirmations/{id}/approve", a.requireAdmin(a.approveConfirmation))
+	mux.HandleFunc("POST /api/tool-confirmations/{id}/deny", a.requireAdmin(a.denyConfirmation))
+	mux.HandleFunc("GET /api/tool-confirmations/mine", a.requireTokenOrSession(a.listMineConfirmations))
+	mux.HandleFunc("POST /api/tool-confirmations/mine/{id}/approve", a.requireTokenOrSession(a.decideMineConfirmation("approve")))
+	mux.HandleFunc("POST /api/tool-confirmations/mine/{id}/deny", a.requireTokenOrSession(a.decideMineConfirmation("deny")))
 	// Reports are the auditor's working surface (F26): generating and
 	// exporting is read-side work; deleting a frozen report stays
 	// admin/security.
