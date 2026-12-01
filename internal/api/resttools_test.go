@@ -203,3 +203,86 @@ func TestRESTToolTestEndpoint(t *testing.T) {
 		t.Fatalf("test unreachable REST tool: status=%d out=%+v, want 502 + ok false", code, out)
 	}
 }
+
+// F41 slice 1: the action risk is declared at registration, shown
+// in the list view, and defaults to write when omitted.
+func TestRESTToolsRiskField(t *testing.T) {
+	srv, _, adminSess, _ := setupTokensAPI(t)
+
+	call := func(method, path, sess string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if sess != "" {
+			req.Header.Set("Authorization", "Bearer "+sess)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	schema := json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"}},"required":["employee_id"]}`)
+	base := map[string]any{
+		"name": "risky_tool", "description": "d", "base_url": "https://hr.example.invalid",
+		"method": "POST", "path": "/send", "input_schema": schema,
+		"max_data_level": "internal", "min_tier": "byoa",
+	}
+	// Unknown risk value is a 400.
+	bad := map[string]any{}
+	for k, v := range base {
+		bad[k] = v
+	}
+	bad["risk"] = "delete"
+	if code, _ := call("POST", "/api/mcp/rest-tools", adminSess, bad); code != 400 {
+		t.Fatalf("bad risk: got %d, want 400", code)
+	}
+	// Declared risk is stored and listed.
+	withRisk := map[string]any{}
+	for k, v := range base {
+		withRisk[k] = v
+	}
+	withRisk["risk"] = "external"
+	code, created := call("POST", "/api/mcp/rest-tools", adminSess, withRisk)
+	if code != 201 {
+		t.Fatalf("create with risk: got %d (%v), want 201", code, created)
+	}
+	// Omitted risk defaults to write (strict).
+	noRisk := map[string]any{}
+	for k, v := range base {
+		noRisk[k] = v
+	}
+	noRisk["name"] = "plain_tool"
+	code, _ = call("POST", "/api/mcp/rest-tools", adminSess, noRisk)
+	if code != 201 {
+		t.Fatalf("create without risk: got %d, want 201", code)
+	}
+	_, listed := call("GET", "/api/mcp/rest-tools", adminSess, nil)
+	tools, _ := listed["rest_tools"].([]any)
+	risks := map[string]string{}
+	for _, x := range tools {
+		m, _ := x.(map[string]any)
+		risks[m["name"].(string)] = m["risk"].(string)
+	}
+	if risks["risky_tool"] != "external" {
+		t.Fatalf("risky_tool risk = %q, want external", risks["risky_tool"])
+	}
+	if risks["plain_tool"] != "write" {
+		t.Fatalf("plain_tool risk = %q, want write (strict default)", risks["plain_tool"])
+	}
+	// The seeded demo tool declares its read-only risk.
+	if risks["leave_balance"] != "readonly" {
+		t.Fatalf("seeded leave_balance risk = %q, want readonly", risks["leave_balance"])
+	}
+}

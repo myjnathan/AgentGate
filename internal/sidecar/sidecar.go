@@ -48,6 +48,17 @@
 // each decision through the heartbeat so reads are audited
 // server-side without file names or content leaving the machine.
 //
+// F41 slice 2 adds the employee confirmation channel: a managed
+// agent's suspended high-risk call waits for a human, and the
+// employee is that human. GET /confirmations (loopback only) is
+// the local page where the employee approves or denies their own
+// token's pending calls; the daemon also polls the gateway after
+// every heartbeat tick and logs each newly-seen pending
+// confirmation, so the employee notices it in the daemon log.
+// This is a pull page, not an OS-level popup: a Go daemon has no
+// portable way to pop a window, and the page + log line are the
+// honest form of "弹出" here.
+//
 // This round is rule-based detection only (blueprint: "sidecar 先只
 // 做规则检测"); local-model detection is a later round.
 package sidecar
@@ -58,7 +69,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -328,6 +341,11 @@ type Status struct {
 	// local directory bindings.
 	Tier        string `json:"tier"`
 	DirBindings int    `json:"dir_bindings"`
+	// PendingConfirmations is the last-known number of this
+	// token's pending high-risk tool confirmations (backlog F41
+	// slice 2), from the most recent poll after a heartbeat tick.
+	// Zero before the first poll or when the gateway is silent.
+	PendingConfirmations int `json:"pending_confirmations"`
 }
 
 const maxRecentDecisions = 50
@@ -376,10 +394,16 @@ type Server struct {
 	tier            string
 	dirs            []terminal.DirMapping
 	dirReads        []terminal.DirReadEvent
-	binaryHash      string
-	heartbeatEvery  time.Duration // <=0 disables heartbeats
-	done            chan struct{}
-	stopOnce        sync.Once
+	// confirmSeen / confirmPending are the employee confirmation
+	// channel (backlog F41 slice 2): the last-known pending count
+	// and the ids already logged, so each new pending confirmation
+	// is logged exactly once.
+	confirmSeen    map[string]struct{}
+	confirmPending int
+	binaryHash     string
+	heartbeatEvery time.Duration // <=0 disables heartbeats
+	done           chan struct{}
+	stopOnce       sync.Once
 }
 
 // policyRefreshInterval is how often a proxied request may trigger a
@@ -444,6 +468,10 @@ func (s *Server) StartBackground() {
 				return
 			case <-t.C:
 				_ = s.sendHeartbeat()
+				// Employee confirmation channel (backlog F41
+				// slice 2): notice newly-seen pending calls
+				// once per heartbeat tick, same interval.
+				s.checkConfirmations()
 			}
 		}
 	}()
@@ -583,11 +611,18 @@ func (s *Server) refreshPolicy(token string) {
 	s.detMu.Unlock()
 	s.policyMu.Lock()
 	s.policy = snap
-	s.policySource = "gateway"
-	s.policyRefreshed = time.Now()
 	s.dirs = append([]terminal.DirMapping(nil), snap.Directories...)
 	s.policyMu.Unlock()
+	// The cache is persisted BEFORE the source flips to "gateway":
+	// a reader that sees "gateway" must be able to rely on the
+	// cache file already existing (TestPolicyCacheSurvivesRestart
+	// waits on the source, then stats the file — flipping first
+	// raced the write under load).
 	s.savePolicyCache()
+	s.policyMu.Lock()
+	s.policySource = "gateway"
+	s.policyRefreshed = time.Now()
+	s.policyMu.Unlock()
 }
 
 // maybeRefreshPolicy triggers a background refresh at most once per
@@ -760,6 +795,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 	mux.HandleFunc("POST /v1/files/read", s.handleFileRead)
+	// Employee confirmation channel (backlog F41 slice 2).
+	mux.HandleFunc("GET /confirmations", s.handleConfirmationsPage)
+	mux.HandleFunc("POST /confirmations/{id}/approve", s.handleConfirmationDecision("approve"))
+	mux.HandleFunc("POST /confirmations/{id}/deny", s.handleConfirmationDecision("deny"))
 	return mux
 }
 
@@ -974,6 +1013,7 @@ func (s *Server) Status() Status {
 		}
 	}
 	dirBindings := len(s.cfg.Directories)
+	confirmPending := s.confirmPending
 	s.policyMu.Unlock()
 
 	s.mu.Lock()
@@ -1003,13 +1043,14 @@ func (s *Server) Status() Status {
 			DirDenied:          s.counters.DirDenied,
 			DirSummaries:       s.counters.DirSummaries,
 		},
-		Recent:           recent,
-		PolicyVersion:    policyVersion,
-		PolicySource:     policySource,
-		HeartbeatEnabled: heartbeatEnabled,
-		OfflineBuffered:  offlineBuffered,
-		Tier:             tier,
-		DirBindings:      dirBindings,
+		Recent:               recent,
+		PolicyVersion:        policyVersion,
+		PolicySource:         policySource,
+		HeartbeatEnabled:     heartbeatEnabled,
+		OfflineBuffered:      offlineBuffered,
+		Tier:                 tier,
+		DirBindings:          dirBindings,
+		PendingConfirmations: confirmPending,
 	}
 	if !policyRefreshed.IsZero() {
 		t := policyRefreshed
@@ -1048,6 +1089,186 @@ func (s *Server) noteToken(token string) {
 	s.policyMu.Lock()
 	s.lastToken = token
 	s.policyMu.Unlock()
+}
+
+// ---- employee confirmation channel (backlog F41, slice 2) ----
+//
+// A managed agent's high-risk call can suspend for a human
+// decision. The employee is that human: the loopback page lists
+// this token's pending confirmations, and the daemon logs each
+// newly-seen one after every heartbeat tick so the employee
+// notices it. Decisions go through the gateway's /mine endpoints
+// with the agent token, so an employee can only decide their own
+// agent's calls. The page never shows call arguments or their
+// fingerprint — the employee deciding their own call knows what
+// they asked the agent to do; the gateway's /mine view carries the
+// fingerprint only for the admin queue.
+
+// mineConfirmation is one pending confirmation from the gateway's
+// GET /api/tool-confirmations/mine response.
+type mineConfirmation struct {
+	ID        string `json:"id"`
+	Tool      string `json:"tool"`
+	Actor     string `json:"actor"`
+	Risk      string `json:"risk"`
+	Status    string `json:"status"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// fetchMineConfirmations asks the gateway for this token's pending
+// confirmations. ok=false means "unknown" (no token yet, or the
+// gateway did not answer): callers must leave the last-known state
+// alone rather than report zero.
+func (s *Server) fetchMineConfirmations() ([]mineConfirmation, bool) {
+	s.policyMu.Lock()
+	token := s.lastToken
+	s.policyMu.Unlock()
+	if token == "" {
+		return nil, false
+	}
+	req, err := http.NewRequest(http.MethodGet,
+		strings.TrimSuffix(s.cfg.GatewayURL, "/")+"/api/tool-confirmations/mine", nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.shortCli.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return nil, false
+	}
+	var out struct {
+		Confirmations []mineConfirmation `json:"confirmations"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return nil, false
+	}
+	if out.Confirmations == nil {
+		out.Confirmations = []mineConfirmation{}
+	}
+	return out.Confirmations, true
+}
+
+// checkConfirmations polls the gateway and logs each newly-seen
+// pending confirmation once. Best effort: a silent gateway leaves
+// the last-known count untouched.
+func (s *Server) checkConfirmations() {
+	recs, ok := s.fetchMineConfirmations()
+	if !ok {
+		return
+	}
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	seen := make(map[string]struct{}, len(recs))
+	for _, rec := range recs {
+		seen[rec.ID] = struct{}{}
+		if _, known := s.confirmSeen[rec.ID]; !known {
+			log.Printf("pending tool confirmation %s: %s (%s) by %s — approve or deny at http://%s/confirmations",
+				rec.ID, rec.Tool, rec.Risk, rec.Actor, s.cfg.Listen)
+		}
+	}
+	s.confirmSeen = seen
+	s.confirmPending = len(recs)
+}
+
+// handleConfirmationsPage renders the loopback confirmation page:
+// this token's pending calls, each with Approve / Deny buttons.
+// The page refreshes itself every 15 seconds — entries live at
+// most 5 minutes, so a stale view would offer dead decisions.
+func (s *Server) handleConfirmationsPage(w http.ResponseWriter, r *http.Request) {
+	s.policyMu.Lock()
+	hasToken := s.lastToken != ""
+	s.policyMu.Unlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	var b strings.Builder
+	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">` +
+		`<meta name="viewport" content="width=device-width, initial-scale=1">` +
+		`<meta http-equiv="refresh" content="15"><title>待确认的高危调用 — AgentGate</title>` +
+		`<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:32px auto;padding:0 16px;color:#0f172a}` +
+		`table{border-collapse:collapse;width:100%}th,td{border:1px solid #cbd5e1;padding:8px;text-align:left;font-size:14px}` +
+		`th{background:#f1f5f9}button{padding:6px 14px;margin-right:6px;cursor:pointer}` +
+		`.danger{background:#fee2e2;border:1px solid #fca5a5}.muted{color:#64748b}</style></head><body>`)
+	b.WriteString("<h1>待确认的高危调用</h1>")
+	b.WriteString(`<p class="muted">你的 Agent 发起的高危工具调用（写入 / 对外发送 / 执行命令）须有人确认后才执行。` +
+		`一次批准只放行这一次调用；5 分钟内无人决定即过期。页面每 15 秒自动刷新。</p>`)
+	if !hasToken {
+		b.WriteString(`<p><strong>尚未收到 Agent 令牌。</strong>先让你的 Agent 经 ag-guard 发一次模型请求，` +
+			`本页才能列出属于它的待确认调用。</p>`)
+	} else if recs, ok := s.fetchMineConfirmations(); !ok {
+		b.WriteString(`<p><strong>网关暂不可达。</strong>待确认列表未能刷新，稍后再试；` +
+			`网关断网期间高危调用按缓存策略 fail-closed，不会静默放行。</p>`)
+	} else if len(recs) == 0 {
+		b.WriteString(`<p>当前没有待确认的调用。</p>`)
+	} else {
+		b.WriteString(`<table><thead><tr><th>工具</th><th>风险</th><th>调用方</th><th>过期时间</th><th>决定</th></tr></thead><tbody>`)
+		for _, rec := range recs {
+			b.WriteString("<tr><td>" + html.EscapeString(rec.Tool) + "</td><td>" +
+				html.EscapeString(rec.Risk) + "</td><td>" + html.EscapeString(rec.Actor) +
+				"</td><td>" + html.EscapeString(rec.ExpiresAt) + "</td><td>" +
+				`<form method="post" action="/confirmations/` + html.EscapeString(rec.ID) +
+				`/approve" style="display:inline"><button type="submit">批准</button></form>` +
+				`<form method="post" action="/confirmations/` + html.EscapeString(rec.ID) +
+				`/deny" style="display:inline"><button type="submit" class="danger">拒绝</button></form>` +
+				"</td></tr>")
+		}
+		b.WriteString("</tbody></table>")
+	}
+	b.WriteString(`<p class="muted">本页只在本机可访问（127.0.0.1）。批准后 Agent 须用原参数重发该调用才会执行一次；` +
+		`拒绝或过期后重发一律拒绝。</p></body></html>`)
+	_, _ = w.Write([]byte(b.String()))
+}
+
+// handleConfirmationDecision proxies one employee decision to the
+// gateway's /mine endpoint with the agent token, then returns to
+// the list. A gateway error is shown on a small error page instead
+// of a silent redirect, so a failed decision is never mistaken
+// for an accepted one.
+func (s *Server) handleConfirmationDecision(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		s.policyMu.Lock()
+		token := s.lastToken
+		s.policyMu.Unlock()
+		if token == "" {
+			s.confirmationErrorPage(w, "尚未收到 Agent 令牌，无法提交决定。")
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost,
+			strings.TrimSuffix(s.cfg.GatewayURL, "/")+"/api/tool-confirmations/mine/"+id+"/"+action,
+			strings.NewReader("{}"))
+		if err != nil {
+			s.confirmationErrorPage(w, "无法构造决定请求。")
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := s.shortCli.Do(req)
+		if err != nil {
+			s.confirmationErrorPage(w, "网关不可达，决定未提交。")
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode != http.StatusOK {
+			s.confirmationErrorPage(w, fmt.Sprintf("网关拒绝了该决定（HTTP %d）：该调用可能已过期或已被处理。", resp.StatusCode))
+			return
+		}
+		http.Redirect(w, r, "/confirmations", http.StatusSeeOther)
+	}
+}
+
+func (s *Server) confirmationErrorPage(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusBadGateway)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">`+
+		`<title>决定未提交 — AgentGate</title></head><body>`+
+		`<h1>决定未提交</h1><p>%s</p>`+
+		`<p><a href="/confirmations">返回待确认列表</a></p></body></html>`,
+		html.EscapeString(msg))
 }
 
 // findingCategories lists the distinct "category:kind" pairs of a

@@ -35,6 +35,15 @@ type fakeGateway struct {
 	heartbeats    []string
 	heartbeatTier string
 	failChat      bool
+	// Employee confirmation channel (backlog F41 slice 2): mine
+	// holds the pending records GET /api/tool-confirmations/mine
+	// returns; mineAuth records the Authorization header of every
+	// mine call; mineDecisions records "approve:tc_…" / "deny:tc_…"
+	// in arrival order. mineFail makes decision calls fail.
+	mine          []map[string]any
+	mineAuth      []string
+	mineDecisions []string
+	mineFail      bool
 }
 
 func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +81,38 @@ func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			resp["tier"] = tier
 		}
 		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+	// Employee confirmation channel (backlog F41 slice 2).
+	if r.URL.Path == "/api/tool-confirmations/mine" && r.Method == http.MethodGet {
+		f.mu.Lock()
+		f.mineAuth = append(f.mineAuth, r.Header.Get("Authorization"))
+		mine := append([]map[string]any(nil), f.mine...)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"confirmations": mine})
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/tool-confirmations/mine/") && r.Method == http.MethodPost {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/tool-confirmations/mine/"), "/")
+		f.mu.Lock()
+		f.mineAuth = append(f.mineAuth, r.Header.Get("Authorization"))
+		fail := f.mineFail
+		if !fail && len(parts) == 2 {
+			f.mineDecisions = append(f.mineDecisions, parts[1]+":"+parts[0])
+		}
+		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		status := "approved"
+		if len(parts) == 2 && parts[1] == "deny" {
+			status = "denied"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"confirmation": map[string]any{"id": parts[0], "status": status}})
 		return
 	}
 	f.mu.Lock()

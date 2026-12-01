@@ -120,6 +120,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/semidx"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 	"github.com/myjnathan/agentgate/internal/webui"
 )
 
@@ -419,7 +420,13 @@ func main() {
 	// model gateway (which marks) and the MCP gateway (which
 	// enforces the action fallback on high-risk tool calls).
 	mcpSrv.SetInjectionSuspicion(gw.InjectionSuspicion())
+	// F41 slice 1: the pending-confirmation store is shared by the
+	// MCP server (which suspends calls) and the management API
+	// (which lists and decides the queue).
+	confirms := toolrisk.New(toolrisk.DefaultTTL)
+	mcpSrv.SetConfirmations(confirms)
 	rest := api.New(st, au, box, al)
+	rest.SetConfirmations(confirms)
 	rest.SetTracer(otelTracer)
 	// First-run onboarding (backlog F34): the gateway's runtime
 	// setters, so the console can switch phases, apply templates

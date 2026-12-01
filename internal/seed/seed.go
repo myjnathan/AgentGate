@@ -149,6 +149,8 @@ func Demo(st *store.Store, box *secretbox.Box, selfBaseURL string) error {
 			BaseURL:     selfBaseURL + "/mock/demo/hr", Method: "GET", Path: "/leave-balance",
 			InputSchema:  []byte(`{"type":"object","properties":{"employee_id":{"type":"string"}},"required":["employee_id"]}`),
 			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true,
+			// F41: a GET balance lookup changes nothing.
+			Risk: "readonly",
 		}
 		sum := sha256.Sum256([]byte("skill-content-v1"))
 		s.Skills["sk_reimburse_helper"] = &store.Skill{

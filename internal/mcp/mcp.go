@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/myjnathan/agentgate/internal/audit"
 	"github.com/myjnathan/agentgate/internal/auth"
@@ -30,6 +31,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/restadapter"
 	"github.com/myjnathan/agentgate/internal/semidx"
 	"github.com/myjnathan/agentgate/internal/store"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 type Server struct {
@@ -49,6 +51,10 @@ type Server struct {
 	// shared with the model gateway; nil means the action
 	// fallback is off.
 	injSuspicion *inject.Tracker
+	// confirms is the pending high-risk call confirmation store
+	// (F41 slice 1) shared with the management API; nil means
+	// the confirm path is off and confirm decisions fail closed.
+	confirms *toolrisk.Confirmations
 	// ToolMinTier: minimum tier required per tool (default BYOA).
 	ToolMinTier map[string]store.Tier
 }
@@ -78,6 +84,14 @@ func (s *Server) SetInjectionSuspicion(tr *inject.Tracker) {
 	s.injSuspicion = tr
 }
 
+// SetConfirmations wires the pending high-risk call confirmation
+// store (backlog F41, slice 1) shared with the management API.
+// Nil means the confirm path is off and confirm decisions fail
+// closed (denied) instead of suspending the call.
+func (s *Server) SetConfirmations(c *toolrisk.Confirmations) {
+	s.confirms = c
+}
+
 func New(st *store.Store, au *auth.Service, al *audit.Log, det *guard.Detector, fed *federation.Registry, rest *restadapter.Adapter) *Server {
 	return &Server{st: st, auth: au, audit: al, det: det, fed: fed, rest: rest, ToolMinTier: map[string]store.Tier{
 		"kb_get": store.TierManaged, // full-text reads of confidential docs: managed only
@@ -95,6 +109,21 @@ type toolDef struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	InputSchema any    `json:"inputSchema"`
+	// Risk is the F41 action risk (readonly / write / external /
+	// exec); clients ignore unknown fields, so older agents keep
+	// working while newer ones can show it.
+	Risk string `json:"risk,omitempty"`
+}
+
+// builtinToolRisk is the static F41 risk of every built-in tool:
+// they are all reads, so all readonly. A built-in that ever writes
+// must declare its real risk here.
+var builtinToolRisk = map[string]toolrisk.Risk{
+	"whoami": toolrisk.RiskReadOnly, "kb_search": toolrisk.RiskReadOnly,
+	"kb_get": toolrisk.RiskReadOnly, "kb_catalog": toolrisk.RiskReadOnly,
+	"kb_entries": toolrisk.RiskReadOnly, "kb_structure": toolrisk.RiskReadOnly,
+	"kb_section": toolrisk.RiskReadOnly, "kb_pack_list": toolrisk.RiskReadOnly,
+	"kb_pack_get": toolrisk.RiskReadOnly,
 }
 
 var tools = []toolDef{
@@ -270,7 +299,7 @@ func (s *Server) serveTraced(w http.ResponseWriter, r *http.Request, req rpcRequ
 	}()
 	switch req.Method {
 	case "tools/call":
-		s.callTool(rec, r.Context(), req, tok, user)
+		s.callTool(rec, r, req, tok, user)
 	case "prompts/get":
 		s.getPrompt(rec, req, tok, user)
 	}
@@ -351,6 +380,7 @@ func (s *Server) listTools(ctx context.Context, tok *store.APIToken, user *store
 		if knowledgeCut && knowledgeTools[t.Name] {
 			continue
 		}
+		t.Risk = string(builtinToolRisk[t.Name])
 		out = append(out, t)
 	}
 	if s.fed != nil {
@@ -363,10 +393,12 @@ func (s *Server) listTools(ctx context.Context, tok *store.APIToken, user *store
 				continue
 			}
 			for _, t := range uts {
+				risk, _ := toolrisk.ParseRisk(up.ToolRisks[t.Name])
 				out = append(out, toolDef{
 					Name:        up.Name + "." + t.Name,
 					Description: "[" + up.Name + "] " + t.Description,
 					InputSchema: t.InputSchema,
+					Risk:        string(risk),
 				})
 			}
 		}
@@ -376,10 +408,12 @@ func (s *Server) listTools(ctx context.Context, tok *store.APIToken, user *store
 			if !restToolVisible(rt, tok) {
 				continue
 			}
+			risk, _ := toolrisk.ParseRisk(rt.Risk)
 			out = append(out, toolDef{
 				Name:        "rest." + rt.Name,
 				Description: "[REST] " + rt.Description,
 				InputSchema: rt.InputSchema,
+				Risk:        string(risk),
 			})
 		}
 	}
@@ -410,41 +444,111 @@ func restToolVisible(rt *store.RESTTool, tok *store.APIToken) bool {
 	return rt.Enabled && tierRank(tok.Tier) >= tierRank(rt.MinTier)
 }
 
-// toolMaxLevel resolves the highest data level a tool may return,
-// the F41 stand-in for tool risk (backlog F39 slice 2): a tool
-// whose declared max level is confidential or above counts as
-// high-risk while its caller's session is injection-suspect.
-// Built-in knowledge tools read up to the caller's tier cap;
-// federated and REST tools carry their own MaxDataLevel. Anything
-// else (whoami, unknown names) is not high-risk — unknown tools
-// keep their "unknown tool" answer from the normal path, so the
-// fallback never changes what an unknown tool looks like.
-func (s *Server) toolMaxLevel(name string, tok *store.APIToken) (store.DataLevel, bool) {
+// argsDataPolicy applies the absolute data-policy gates on a
+// call's arguments before the risk matrix runs: banned content is
+// blocked outright, and arguments classified above the tool's (or
+// upstream's) MaxDataLevel are never sent. These gates are absolute
+// — a call that can never execute must not be suspended for a
+// confirmation first. Built-in tools are exempt: their arguments are
+// never sent anywhere (kb_search only filters results by tier), and
+// unknown tools are left to the normal path. The dispatch functions
+// repeat the same checks (defence in depth); this pre-check only
+// changes what a confirmable call reports.
+func (s *Server) argsDataPolicy(name string, args map[string]any) (blocked bool, reason string) {
+	var cap store.DataLevel
+	var capReason string
 	if strings.HasPrefix(name, "rest.") {
 		if s.rest == nil {
-			return store.LevelPublic, false
+			return false, ""
 		}
 		rt, ok := s.rest.Tool(name[len("rest."):])
 		if !ok {
-			return store.LevelPublic, false
+			return false, ""
 		}
-		return rt.MaxDataLevel, true
-	}
-	if i := strings.Index(name, "."); i > 0 {
+		cap, capReason = rt.MaxDataLevel, "data_level_exceeds_tool"
+	} else if i := strings.Index(name, "."); i > 0 {
 		if s.fed == nil {
-			return store.LevelPublic, false
+			return false, ""
 		}
 		up, ok := s.fed.Upstream(name[:i])
 		if !ok {
-			return store.LevelPublic, false
+			return false, ""
 		}
-		return up.MaxDataLevel, true
+		cap, capReason = up.MaxDataLevel, "data_level_exceeds_upstream"
+	} else {
+		return false, ""
 	}
-	switch name {
-	case "kb_search", "kb_get", "kb_catalog", "kb_entries", "kb_structure", "kb_section", "kb_pack_list", "kb_pack_get":
-		return kb.MaxLevelForTier(tok.Tier), true
+	argJSON, _ := json.Marshal(args)
+	findings := s.det.Scan(string(argJSON))
+	for _, f := range findings {
+		if f.Category == guard.CatBanned {
+			return true, "banned_content"
+		}
 	}
-	return store.LevelPublic, false
+	if lvl := guard.Classify(findings); lvl > cap {
+		return true, capReason
+	}
+	return false, ""
+}
+
+// toolTierVisible is the static tier rule tools/list and tools/call
+// both apply (backlog F31): a tool whose minimum tier the caller
+// does not meet is invisible, and the call is denied as an unknown
+// tool. The risk gate consults it first so a tier denial never
+// leaks through as a risk denial.
+func (s *Server) toolTierVisible(name string, tok *store.APIToken) bool {
+	if strings.HasPrefix(name, "rest.") {
+		if s.rest == nil {
+			return false
+		}
+		rt, ok := s.rest.Tool(name[len("rest."):])
+		return ok && restToolVisible(rt, tok)
+	}
+	if i := strings.Index(name, "."); i > 0 {
+		if s.fed == nil {
+			return false
+		}
+		up, ok := s.fed.Upstream(name[:i])
+		return ok && upstreamVisible(up, tok)
+	}
+	return s.builtinToolVisible(tok, name)
+}
+
+// statically readonly; REST tools carry their declared risk
+// (undeclared means write, strict); federated tools take the
+// admin-declared per-tool risk from the upstream record (undeclared
+// means write). The second return is false for anything that is not
+// a known tool — unknown tools keep their "unknown tool" answer from
+// the normal path, so risk grading never changes what an unknown
+// tool looks like. It replaces the F39 slice 2 stand-in that used
+// the tool's data level as a proxy for "high-risk".
+func (s *Server) toolRisk(name string) (toolrisk.Risk, bool) {
+	if strings.HasPrefix(name, "rest.") {
+		if s.rest == nil {
+			return "", false
+		}
+		rt, ok := s.rest.Tool(name[len("rest."):])
+		if !ok {
+			return "", false
+		}
+		risk, _ := toolrisk.ParseRisk(rt.Risk)
+		return risk, true
+	}
+	if i := strings.Index(name, "."); i > 0 {
+		if s.fed == nil {
+			return "", false
+		}
+		up, ok := s.fed.Upstream(name[:i])
+		if !ok {
+			return "", false
+		}
+		risk, _ := toolrisk.ParseRisk(up.ToolRisks[name[i+1:]])
+		return risk, true
+	}
+	if risk, ok := builtinToolRisk[name]; ok {
+		return risk, true
+	}
+	return "", false
 }
 
 // callFederatedTool forwards a "<namespace>.<tool>" call to its
@@ -592,31 +696,105 @@ func (s *Server) callRESTTool(w http.ResponseWriter, ctx context.Context, req rp
 	})
 }
 
-func (s *Server) callTool(w http.ResponseWriter, ctx context.Context, req rpcRequest, tok *store.APIToken, user *store.User) {
+// confirmationHeader carries a confirmation id on the retry of a
+// suspended call: the agent re-issues the same tools/call with
+// this header after an admin approved it in the queue.
+const confirmationHeader = "X-AgentGate-Confirmation"
+
+func (s *Server) callTool(w http.ResponseWriter, r *http.Request, req rpcRequest, tok *store.APIToken, user *store.User) {
 	var params struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
 	}
 	_ = json.Unmarshal(req.Params, &params)
 
-	// F39 slice 2: the action fallback — a session the injection
-	// layers flagged suspect (an alert or block on non-user
-	// content within SuspicionTTL) may not call a high-risk tool:
-	// one whose declared max data level is confidential or above.
-	// Until F41 lands with real risk grades, the tool's data
-	// level stands in for "high-risk" (see toolMaxLevel). The
-	// denial is the same data-policy refusal (-32004) the other
-	// gates use, and it is audited as a violation. tools/list is
-	// not filtered: suspicion is transient, and the list must not
-	// leak it to the agent (the same reason argument-dependent
-	// gates stay call-side only, backlog F31).
-	if lvl, ok := s.toolMaxLevel(params.Name, tok); ok && lvl >= store.LevelConfidential &&
-		s.injSuspicion != nil && s.injSuspicion.IsSuspect(tok.ID) {
-		s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
-			Kind: "violation", Action: "tool_call_denied", Decision: "block",
-			Detail: map[string]string{"tool": params.Name, "reason": "injection_suspect_session"}})
-		writeRPCError(w, req.ID, -32004, "request blocked by data policy")
-		return
+	// F41: the tool-risk gate runs before dispatch. Unknown tools
+	// skip it (they keep their "unknown tool" answer from the
+	// normal path), and tier-invisible tools skip it too, so a tier
+	// denial never leaks through as a risk denial (backlog F31).
+	// A known, visible tool's risk decides allow / deny / confirm
+	// via the policy matrix. The F39 slice 2 stand-in that used
+	// the tool's data level as a proxy for "high-risk" is replaced
+	// by the real risk grade here: a suspect session's non-readonly
+	// calls escalate inside the matrix (see toolrisk.Evaluate),
+	// and reads stay available.
+	if risk, known := s.toolRisk(params.Name); known && s.toolTierVisible(params.Name, tok) {
+		// Absolute data-policy gates first: a call whose arguments
+		// can never be sent must not be suspended for a
+		// confirmation first.
+		if blocked, reason := s.argsDataPolicy(params.Name, params.Arguments); blocked {
+			s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+				Kind: "violation", Action: "tool_call_denied", Decision: "block",
+				Detail: map[string]string{"tool": params.Name, "reason": reason}})
+			writeRPCError(w, req.ID, -32004, "request blocked by data policy")
+			return
+		}
+		fp := toolrisk.FingerprintArgs(params.Arguments)
+		if confID := r.Header.Get(confirmationHeader); confID != "" {
+			// Retry of a suspended call: the confirmation must
+			// be approved, unexpired and bound to this exact
+			// call (tool + token + argument fingerprint).
+			// Consumption is exactly-once; a failed consume is
+			// a -32004, never a silent re-run. Approval does not
+			// re-run the matrix (the approval itself is the
+			// authorization), but dispatch below still applies
+			// the tier, DLP and data-level gates to the call.
+			consumed := s.confirms != nil
+			if consumed {
+				_, consumed = s.confirms.Consume(confID, params.Name, tok.ID, fp)
+			}
+			if !consumed {
+				s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+					Kind: "violation", Action: "tool_call_denied", Decision: "block",
+					Detail: map[string]string{"tool": params.Name, "reason": "confirmation_invalid"}})
+				writeRPCError(w, req.ID, -32004, "confirmation invalid or already used")
+				return
+			}
+		} else {
+			// The argument data level feeds the matrix; read-only
+			// tools skip the scan (their decision never depends
+			// on it).
+			level := store.LevelPublic
+			if risk != toolrisk.RiskReadOnly {
+				argJSON, _ := json.Marshal(params.Arguments)
+				level = guard.Classify(s.det.Scan(string(argJSON)))
+			}
+			suspect := s.injSuspicion != nil && s.injSuspicion.IsSuspect(tok.ID)
+			switch toolrisk.Evaluate(risk, tok.Tier, level, suspect) {
+			case toolrisk.DecisionDeny:
+				s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+					Kind: "violation", Action: "tool_call_denied", Decision: "block",
+					Detail: map[string]string{"tool": params.Name, "risk": string(risk), "reason": "tool_risk_denied"}})
+				writeRPCError(w, req.ID, -32004, "request blocked by data policy")
+				return
+			case toolrisk.DecisionConfirm:
+				if s.confirms == nil {
+					// Fail closed when the confirm path is not
+					// wired: a call that needs a human must not
+					// run without one.
+					s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+						Kind: "violation", Action: "tool_call_denied", Decision: "block",
+						Detail: map[string]string{"tool": params.Name, "risk": string(risk), "reason": "confirmation_unavailable"}})
+					writeRPCError(w, req.ID, -32004, "request blocked by data policy")
+					return
+				}
+				conf, created := s.confirms.CreateOrReuse(params.Name, tok.ID, user.Username, risk, fp)
+				if created {
+					s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+						Kind: "tool_call", Action: "tool_confirmation_created", Decision: "pending",
+						Detail: map[string]string{"tool": params.Name, "risk": string(risk), "confirmation_id": conf.ID}})
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"confirmation_required": true, "confirmation_id": conf.ID,
+					"tool": conf.Tool, "risk": string(conf.Risk),
+					"expires_at": conf.ExpiresAt.Format(time.RFC3339)})
+				writeRPCResult(w, req.ID, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": string(payload)}},
+					"isError": false,
+				})
+				return
+			}
+		}
 	}
 
 	// REST-adapted tools ("rest.<name>", F7) take precedence over the
@@ -626,7 +804,7 @@ func (s *Server) callTool(w http.ResponseWriter, ctx context.Context, req rpcReq
 			writeRPCError(w, req.ID, -32602, "unknown tool")
 			return
 		}
-		s.callRESTTool(w, ctx, req, tok, user, params.Name[len("rest."):], params.Arguments)
+		s.callRESTTool(w, r.Context(), req, tok, user, params.Name[len("rest."):], params.Arguments)
 		return
 	}
 
@@ -636,7 +814,7 @@ func (s *Server) callTool(w http.ResponseWriter, ctx context.Context, req rpcReq
 			writeRPCError(w, req.ID, -32602, "unknown tool")
 			return
 		}
-		s.callFederatedTool(w, ctx, req, tok, user, params.Name[:i], params.Name[i+1:], params.Arguments)
+		s.callFederatedTool(w, r.Context(), req, tok, user, params.Name[:i], params.Name[i+1:], params.Arguments)
 		return
 	}
 

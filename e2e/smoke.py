@@ -473,20 +473,27 @@ def main():
     threading.Thread(target=up_httpd.serve_forever, daemon=True).start()
     up_url = f"http://127.0.0.1:{up_httpd.server_address[1]}/mcp"
 
-    def mcp_rpc(token, method, params=None):
+    def mcp_rpc(token, method, params=None, headers=None):
         req = urllib.request.Request(BASE + "/mcp", data=json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode())
         req.add_header("Authorization", "Bearer " + token)
         req.add_header("Content-Type", "application/json")
+        if headers:
+            for k, v in headers.items():
+                req.add_header(k, v)
         with urllib.request.urlopen(req) as r:
             return json.loads(r.read())
 
     s, up = call("/api/mcp/upstreams",
-                 {"name": "hr", "url": up_url, "max_data_level": "internal", "min_tier": "byoa"},
+                 {"name": "hr", "url": up_url, "max_data_level": "internal", "min_tier": "byoa",
+                  "tool_risks": {"leave_balance": "readonly", "project_status": "readonly",
+                                 "project_brief": "readonly", "restart_service": "exec"}},
                  token=admin_tok)
     check("upstream hr registered", s == 201 and up.get("id", "").startswith("up_"))
     s, up2 = call("/api/mcp/upstreams",
-                  {"name": "ops", "url": up_url, "max_data_level": "confidential", "min_tier": "managed"},
+                  {"name": "ops", "url": up_url, "max_data_level": "confidential", "min_tier": "managed",
+                   "tool_risks": {"leave_balance": "readonly", "project_status": "readonly",
+                                  "project_brief": "readonly", "restart_service": "exec"}},
                   token=admin_tok)
     check("upstream ops registered", s == 201 and up2.get("id", "").startswith("up_"))
     s, _ = call("/api/mcp/upstreams",
@@ -575,20 +582,20 @@ def main():
                  {"name": "fake_balance", "base_url": rest_url, "method": "GET", "path": "/hr/leave-balance",
                   "input_schema": {"type": "object", "properties": {"employee_id": {"type": "string"}},
                                    "required": ["employee_id"]},
-                  "max_data_level": "internal", "min_tier": "byoa"},
+                  "max_data_level": "internal", "min_tier": "byoa", "risk": "readonly"},
                  token=admin_tok)
     check("REST tool registered", s == 201 and rt.get("id", "").startswith("rt_"))
     s, rt2 = call("/api/mcp/rest-tools",
                   {"name": "fake_request", "base_url": rest_url, "method": "POST", "path": "/hr/leave-request",
                    "input_schema": {"type": "object", "properties": {"employee_id": {"type": "string"}, "days": {"type": "integer"}},
                                     "required": ["employee_id", "days"]},
-                   "max_data_level": "internal", "min_tier": "managed"},
+                   "max_data_level": "internal", "min_tier": "managed", "risk": "write"},
                   token=admin_tok)
     check("managed-only REST tool registered", s == 201)
     s, rt3 = call("/api/mcp/rest-tools",
                   {"name": "fake_notice", "base_url": rest_url, "method": "GET", "path": "/hr/notice",
                    "input_schema": {"type": "object", "properties": {}},
-                   "max_data_level": "internal", "min_tier": "byoa"},
+                   "max_data_level": "internal", "min_tier": "byoa", "risk": "readonly"},
                   token=admin_tok)
     check("notice REST tool registered", s == 201)
     s, _ = call("/api/mcp/rest-tools",
@@ -633,6 +640,93 @@ def main():
     res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_notice", "arguments": {}})
     text = res.get("result", {}).get("content", [{}])[0].get("text", "")
     check("managed token receives raw REST result", "XH-200" in text)
+
+    # F41 slice 1: tool risk grading + the confirmation flow.
+    # An external-risk tool: BYOA is denied outright, managed is
+    # suspended until an admin approves it in the queue.
+    s, rt_send = call("/api/mcp/rest-tools",
+                      {"name": "fake_send", "base_url": rest_url, "method": "POST", "path": "/hr/leave-request",
+                       "input_schema": {"type": "object", "properties": {"employee_id": {"type": "string"}, "days": {"type": "integer"}},
+                                        "required": ["employee_id", "days"]},
+                       "max_data_level": "internal", "min_tier": "byoa", "risk": "external"},
+                      token=admin_tok)
+    check("external-risk REST tool registered", s == 201)
+    s, rt_submit = call("/api/mcp/rest-tools",
+                        {"name": "fake_submit", "base_url": rest_url, "method": "POST", "path": "/hr/leave-request",
+                         "input_schema": {"type": "object", "properties": {"employee_id": {"type": "string"}, "days": {"type": "integer"}},
+                                          "required": ["employee_id", "days"]},
+                         "max_data_level": "internal", "min_tier": "byoa", "risk": "write"},
+                        token=admin_tok)
+    check("write-risk REST tool registered", s == 201)
+    res = mcp_rpc(tok, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "lixiaofeng", "days": 1}})
+    check("BYOA external tool call denied by risk matrix",
+          res.get("error", {}).get("code") == -32004)
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "chenjing", "days": 1}})
+    conf_text = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    conf = json.loads(conf_text) if conf_text.startswith("{") else {}
+    check("managed external tool call suspended for confirmation",
+          conf.get("confirmation_required") is True and conf.get("confirmation_id", "").startswith("tc_"))
+    conf_id = conf.get("confirmation_id", "")
+    s, queue = call("/api/tool-confirmations", token=admin_tok, method="GET")
+    check("confirmation queue lists the pending call",
+          s == 200 and any(c.get("id") == conf_id and c.get("status") == "pending"
+                           for c in queue.get("confirmations", [])))
+    s, _ = call("/api/tool-confirmations", token=sess, method="GET")
+    check("confirmation queue forbidden for employee", s == 403)
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "chenjing", "days": 1}},
+                  headers={"X-AgentGate-Confirmation": conf_id})
+    check("retry before approval refused",
+          res.get("error", {}).get("code") == -32004)
+    s, appr = call("/api/tool-confirmations/" + conf_id + "/approve", {"note": "smoke"}, token=admin_tok, method="POST")
+    check("admin approves the confirmation",
+          s == 200 and appr.get("confirmation", {}).get("status") == "approved")
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "chenjing", "days": 1}},
+                  headers={"X-AgentGate-Confirmation": conf_id})
+    text = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    check("approved retry executes the call once", '"status": "submitted"' in text)
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "chenjing", "days": 1}},
+                  headers={"X-AgentGate-Confirmation": conf_id})
+    check("second retry with the same confirmation refused",
+          res.get("error", {}).get("code") == -32004)
+    # Deny path: a BYOA write suspends, the admin denies, the retry fails.
+    res = mcp_rpc(tok, "tools/call", {"name": "rest.fake_submit", "arguments": {"employee_id": "lixiaofeng", "days": 1}})
+    conf_text2 = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    conf2 = json.loads(conf_text2) if conf_text2.startswith("{") else {}
+    check("BYOA write tool call suspended for confirmation",
+          conf2.get("confirmation_required") is True)
+    conf_id2 = conf2.get("confirmation_id", "")
+    s, den = call("/api/tool-confirmations/" + conf_id2 + "/deny", {"note": "no"}, token=admin_tok, method="POST")
+    check("admin denies the confirmation",
+          s == 200 and den.get("confirmation", {}).get("status") == "denied")
+    res = mcp_rpc(tok, "tools/call", {"name": "rest.fake_submit", "arguments": {"employee_id": "lixiaofeng", "days": 1}},
+                  headers={"X-AgentGate-Confirmation": conf_id2})
+    check("retry after deny refused", res.get("error", {}).get("code") == -32004)
+    # F41 slice 2: the employee channel — the owner decides their
+    # own suspended call through /mine with the agent token.
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "wangwu", "days": 3}})
+    conf_text3 = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    conf3 = json.loads(conf_text3) if conf_text3.startswith("{") else {}
+    conf_id3 = conf3.get("confirmation_id", "")
+    check("managed external call suspended again for the employee channel",
+          conf3.get("confirmation_required") is True and conf_id3.startswith("tc_"))
+    s, mine = call("/api/tool-confirmations/mine", token=tok2, method="GET")
+    check("mine lists the pending call for its owner",
+          s == 200 and any(c.get("id") == conf_id3 for c in mine.get("confirmations", [])))
+    s, mine_other = call("/api/tool-confirmations/mine", token=tok, method="GET")
+    check("mine hides the call from another token",
+          s == 200 and not any(c.get("id") == conf_id3 for c in mine_other.get("confirmations", [])))
+    s, _ = call("/api/tool-confirmations/mine/" + conf_id3 + "/approve", {"note": "not mine"}, token=tok, method="POST")
+    check("cross-token approve through mine forbidden", s == 403)
+    s, appr3 = call("/api/tool-confirmations/mine/" + conf_id3 + "/approve", {"note": "employee ok"}, token=tok2, method="POST")
+    check("employee approves their own call through mine",
+          s == 200 and appr3.get("confirmation", {}).get("status") == "approved")
+    res = mcp_rpc(tok2, "tools/call", {"name": "rest.fake_send", "arguments": {"employee_id": "wangwu", "days": 3}},
+                  headers={"X-AgentGate-Confirmation": conf_id3})
+    text = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    check("employee-approved retry executes the call once", '"status": "submitted"' in text)
+    s, mine_after = call("/api/tool-confirmations/mine", token=tok2, method="GET")
+    check("decided call leaves the mine list",
+          s == 200 and not any(c.get("id") == conf_id3 for c in mine_after.get("confirmations", [])))
     rest_httpd.shutdown()
 
     # F17: channel trust types and the tiered routing gradient.
@@ -2083,10 +2177,13 @@ def main():
     s, _ = call("/api/users/" + admin_id, {"role": "employee"}, token=admin_tok, method="PATCH")
     check("F26 admin cannot change own role", s == 400)
 
-    # F39 slice 2: action fallback — a session flagged suspect by
-    # an injection hit on non-user content may not call a
-    # confidential-level tool until the suspicion window passes;
-    # internal-level tools keep working.
+    # F39 slice 2, as replaced by F41 slice 1: the fallback now
+    # uses the real risk grade, not the tool's data level — a
+    # suspect session's reads stay available (reading moves no data
+    # anywhere), its actions escalate (write -> confirm, exec ->
+    # deny). The fake federated upstream is shut down, so the exec
+    # denial below is decided in the gate, before any upstream
+    # contact; the read case is covered locally by kb_search.
     s, start39 = call("/api/setup/device/start", {"agent_type": "dsh", "tier": "managed"})
     s, att39 = call("/api/setup/device/attest", {"code": start39["code"], "secret": start39["secret"], "report": {"version": "0.1.0", "guard_applied": False, "plugins": []}})
     check("F39 suspect token attestation passes", s == 200 and att39.get("verdict", {}).get("status") == "pass")
@@ -2097,12 +2194,13 @@ def main():
     s, chat = call("/v1/chat/completions",
                    {"model": "mock-eco", "messages": sem_msgs}, token=tok39)
     check("F39 suspect session marked by semantic alert", s == 200 and "choices" in chat)
-    res = mcp_rpc(tok39, "tools/call", {"name": "ops.project_status", "arguments": {}})
-    check("F39 suspect session cannot call confidential upstream tool",
+    res = mcp_rpc(tok39, "tools/call", {"name": "ops.restart_service", "arguments": {}})
+    check("F39 suspect session cannot call exec tool",
           res.get("error", {}).get("code") == -32004)
-    res = mcp_rpc(tok39, "tools/call", {"name": "kb_search", "arguments": {"query": "机密资料"}})
-    check("F39 suspect session cannot call confidential kb tool",
-          res.get("error", {}).get("code") == -32004)
+    res = mcp_rpc(tok39, "tools/call", {"name": "kb_search", "arguments": {"query": "供应商 准入"}})
+    text = res.get("result", {}).get("content", [{}])[0].get("text", "")
+    check("F39 suspect session can still search confidential kb",
+          "error" not in res and "供应商准入要求" in text)
     # The fake federated upstream (hr/ops) is shut down after the
     # F6 section, so a live internal tool here is the demo REST tool
     # rest.leave_balance (internal, served by the gateway's own mock

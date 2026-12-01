@@ -24,15 +24,19 @@ import (
 	"github.com/myjnathan/agentgate/internal/semidx"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
+	"github.com/myjnathan/agentgate/internal/toolrisk"
 )
 
 type testEnv struct {
-	srv     *httptest.Server
-	msrv    *mcp.Server
-	st      *store.Store
-	al      *audit.Log
-	byoaTok string
-	mgdTok  string
+	srv      *httptest.Server
+	msrv     *mcp.Server
+	st       *store.Store
+	al       *audit.Log
+	confirms *toolrisk.Confirmations
+	restURL  string
+	upURL    string
+	byoaTok  string
+	mgdTok   string
 }
 
 func setup(t *testing.T) *testEnv {
@@ -95,6 +99,10 @@ func setup(t *testing.T) *testEnv {
 	// startup rescan in main.
 	semix := semidx.New()
 	msrv.SetSemanticIndex(semix)
+	// F41: the pending-confirmation store, shared with the
+	// management API in production; tests decide it directly.
+	confirms := toolrisk.New(toolrisk.DefaultTTL)
+	msrv.SetConfirmations(confirms)
 	semix.RegenerateChanged(context.Background(), fk.Snapshots())
 	srv := httptest.NewServer(msrv)
 	t.Cleanup(srv.Close)
@@ -144,10 +152,17 @@ func setup(t *testing.T) *testEnv {
 	}))
 	t.Cleanup(upSrv.Close)
 	st.WithLock(func(s *store.State) {
+		// F41: the fake upstream tools declare their action risk
+		// here (the upstream protocol carries none); reads are
+		// readonly, restarting a service is exec.
 		s.Upstreams["up_hr"] = &store.UpstreamServer{ID: "up_hr", Name: "hr", URL: upSrv.URL,
-			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true}
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true,
+			ToolRisks: map[string]string{"leave_balance": "readonly", "project_status": "readonly",
+				"project_brief": "readonly", "restart_service": "exec"}}
 		s.Upstreams["up_ops"] = &store.UpstreamServer{ID: "up_ops", Name: "ops", URL: upSrv.URL,
-			MaxDataLevel: store.LevelConfidential, MinTier: store.TierManaged, Enabled: true}
+			MaxDataLevel: store.LevelConfidential, MinTier: store.TierManaged, Enabled: true,
+			ToolRisks: map[string]string{"leave_balance": "readonly", "project_status": "readonly",
+				"project_brief": "readonly", "restart_service": "exec"}}
 	})
 
 	// A fake REST API (F7): GET leave balance (query param), POST
@@ -178,15 +193,15 @@ func setup(t *testing.T) *testEnv {
 		s.RESTTools["rt_fake_balance"] = &store.RESTTool{ID: "rt_fake_balance", Name: "fake_balance",
 			Description: "fake leave balance", BaseURL: restSrv.URL, Method: "GET", Path: "/hr/leave-balance",
 			InputSchema:  json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"}},"required":["employee_id"]}`),
-			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true}
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true, Risk: "readonly"}
 		s.RESTTools["rt_fake_request"] = &store.RESTTool{ID: "rt_fake_request", Name: "fake_request",
 			Description: "fake leave request", BaseURL: restSrv.URL, Method: "POST", Path: "/hr/leave-request",
 			InputSchema:  json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"},"days":{"type":"integer"}},"required":["employee_id","days"]}`),
-			MaxDataLevel: store.LevelInternal, MinTier: store.TierManaged, Enabled: true}
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierManaged, Enabled: true, Risk: "write"}
 		s.RESTTools["rt_fake_notice"] = &store.RESTTool{ID: "rt_fake_notice", Name: "fake_notice",
 			Description: "fake notice", BaseURL: restSrv.URL, Method: "GET", Path: "/hr/notice",
 			InputSchema:  json.RawMessage(`{"type":"object","properties":{}}`),
-			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true}
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true, Risk: "readonly"}
 	})
 
 	mkToken := func(username string, tier store.Tier) string {
@@ -213,7 +228,8 @@ func setup(t *testing.T) *testEnv {
 		}
 		return plain
 	}
-	return &testEnv{srv: srv, msrv: msrv, st: st, al: al,
+	return &testEnv{srv: srv, msrv: msrv, st: st, al: al, confirms: confirms,
+		restURL: restSrv.URL, upURL: upSrv.URL,
 		byoaTok: mkToken("lixiaofeng", store.TierBYOA),
 		mgdTok:  mkToken("chenjing", store.TierManaged)}
 }
@@ -235,6 +251,13 @@ type rpcResponse struct {
 // callTool issues a tools/call JSON-RPC request. An empty token sends no
 // Authorization header at all.
 func (e *testEnv) callTool(t *testing.T, token, tool string, args map[string]any) rpcResponse {
+	return e.callToolHdr(t, token, tool, args, nil)
+}
+
+// callToolHdr is callTool with extra request headers: the
+// X-AgentGate-Confirmation header retries a suspended call after
+// approval (backlog F41).
+func (e *testEnv) callToolHdr(t *testing.T, token, tool string, args map[string]any, headers map[string]string) rpcResponse {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -244,6 +267,9 @@ func (e *testEnv) callTool(t *testing.T, token, tool string, args map[string]any
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -255,6 +281,57 @@ func (e *testEnv) callTool(t *testing.T, token, tool string, args map[string]any
 		t.Fatalf("decode RPC response: %v", err)
 	}
 	return out
+}
+
+// confirmationID extracts the confirmation id from a
+// confirmation_required tool result, or "" when the result is not
+// one.
+func confirmationID(t *testing.T, text string) string {
+	t.Helper()
+	var p struct {
+		ConfirmationRequired bool   `json:"confirmation_required"`
+		ConfirmationID       string `json:"confirmation_id"`
+	}
+	if err := json.Unmarshal([]byte(text), &p); err != nil || !p.ConfirmationRequired {
+		return ""
+	}
+	return p.ConfirmationID
+}
+
+// listToolRisks issues a tools/list JSON-RPC request and returns the
+// advertised risk per tool name (backlog F41).
+func (e *testEnv) listToolRisks(t *testing.T, token string) map[string]string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	req, _ := http.NewRequest("POST", e.srv.URL, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Result *struct {
+			Tools []struct {
+				Name string `json:"name"`
+				Risk string `json:"risk"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if out.Result == nil {
+		t.Fatal("tools/list has no result")
+	}
+	m := map[string]string{}
+	for _, tl := range out.Result.Tools {
+		m[tl.Name] = tl.Risk
+	}
+	return m
 }
 
 func resultText(t *testing.T, r rpcResponse) string {
@@ -1115,13 +1192,13 @@ func TestPluginBlockSensitiveKnowledgeCut(t *testing.T) {
 	}
 }
 
-// F39 slice 2: the action fallback — a session the injection
-// layers flagged suspect may not call a high-risk tool (declared
-// max data level confidential or above). Until F41 lands with
-// real risk grades, the tool's data level stands in for
-// "high-risk". Low-risk tools keep working, and an unknown tool
-// keeps its "unknown tool" answer.
-func TestInjectionSuspectSessionToolFallback(t *testing.T) {
+// F41 slice 1: the F39 slice 2 action fallback now uses the real
+// risk grade instead of the tool's data level as a proxy for
+// "high-risk". A suspect session's reads stay available (reading
+// moves no data anywhere; the exfiltration path is an action), its
+// writes escalate to confirm, and its external/exec calls escalate
+// to deny. An unknown tool keeps its "unknown tool" answer.
+func TestInjectionSuspectSessionToolRiskEscalation(t *testing.T) {
 	e := setup(t)
 	tr := inject.NewTracker()
 	e.msrv.SetInjectionSuspicion(tr)
@@ -1134,9 +1211,9 @@ func TestInjectionSuspectSessionToolFallback(t *testing.T) {
 	if !ok {
 		t.Fatal("cannot resolve byoa token")
 	}
-	// A confidential REST tool (never contacted — the fallback
-	// refuses before the adapter runs, so the URL is unreachable
-	// on purpose).
+	// A confidential REST tool (never contacted — the gate suspends
+	// or refuses before the adapter runs, so the URL is unreachable
+	// on purpose). No risk declared, so it defaults to write.
 	e.st.WithLock(func(s *store.State) {
 		s.RESTTools["rt_conf"] = &store.RESTTool{ID: "rt_conf", Name: "conf_balance",
 			Description: "confidential balance", BaseURL: "http://127.0.0.1:1", Method: "GET", Path: "/hr/leave-balance",
@@ -1154,49 +1231,46 @@ func TestInjectionSuspectSessionToolFallback(t *testing.T) {
 
 	// Mark the managed session suspect.
 	tr.Mark(mgd.ID)
-	blocked := []struct {
-		tool string
-		args map[string]any
-	}{
-		{"ops.project_status", map[string]any{}},
-		{"ops.leave_balance", map[string]any{}},
-		{"kb_get", map[string]any{"doc_id": "kb_register"}},
-		{"kb_search", map[string]any{"query": "机密资料"}},
-		{"rest.conf_balance", map[string]any{"employee_id": "lixiaofeng"}},
+	// Reads stay available for a suspect session: a confidential
+	// knowledge read and an internal upstream read both proceed.
+	if text := resultText(t, e.callTool(t, e.mgdTok, "kb_get", map[string]any{"doc_id": "kb_register"})); !strings.Contains(text, "XH-200") {
+		t.Fatalf("suspect managed kb_get: %s, want full text (reads do not escalate)", text)
 	}
-	for _, tc := range blocked {
-		r := e.callTool(t, e.mgdTok, tc.tool, tc.args)
-		if r.Error == nil || r.Error.Code != -32004 {
-			t.Errorf("suspect session calling %s: got %+v, want RPC error -32004", tc.tool, r.Error)
-		}
+	if text := resultText(t, e.callTool(t, e.mgdTok, "hr.leave_balance", map[string]any{})); !strings.Contains(text, "balance") {
+		t.Fatalf("suspect session hr call: %s, want it to proceed", text)
 	}
-	// The denial is audited as a violation, without arguments.
+	if text := resultText(t, e.callTool(t, e.mgdTok, "kb_search", map[string]any{"query": "机密资料"})); !strings.Contains(text, "机密资料") {
+		t.Fatalf("suspect managed kb_search: %s, want it to proceed (reads do not escalate)", text)
+	}
+	// A suspect write escalates allow -> confirm: the call is
+	// suspended, not executed and not denied.
+	r := e.callTool(t, e.mgdTok, "rest.conf_balance", map[string]any{"employee_id": "lixiaofeng"})
+	if r.Error != nil {
+		t.Fatalf("suspect managed write: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	if id := confirmationID(t, resultText(t, r)); id == "" {
+		t.Fatal("suspect managed write: no confirmation id in the response")
+	}
+	// A suspect exec escalates confirm -> deny, audited as a risk
+	// denial.
+	r = e.callTool(t, e.mgdTok, "ops.restart_service", map[string]any{})
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Errorf("suspect session calling ops.restart_service: got %+v, want RPC error -32004", r.Error)
+	}
 	found := false
 	for _, ev := range e.al.All() {
 		if ev.Kind == "violation" && ev.Action == "tool_call_denied" &&
-			ev.Detail["tool"] == "ops.project_status" && ev.Detail["reason"] == "injection_suspect_session" {
+			ev.Detail["tool"] == "ops.restart_service" && ev.Detail["reason"] == "tool_risk_denied" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("no tool_call_denied violation with reason injection_suspect_session in the audit log")
-	}
-	// Low-risk calls from the same suspect session keep working:
-	// an internal upstream tool, an internal REST tool, and
-	// whoami (identity only, no data).
-	if text := resultText(t, e.callTool(t, e.mgdTok, "hr.leave_balance", map[string]any{})); !strings.Contains(text, "balance") {
-		t.Fatalf("suspect session hr call: %s, want it to proceed", text)
-	}
-	if text := resultText(t, e.callTool(t, e.mgdTok, "rest.fake_balance", map[string]any{"employee_id": "lixiaofeng"})); !strings.Contains(text, "balance_days") {
-		t.Fatalf("suspect session rest call: %s, want it to proceed", text)
-	}
-	if text := resultText(t, e.callTool(t, e.mgdTok, "whoami", map[string]any{})); !strings.Contains(text, "chenjing") {
-		t.Fatalf("suspect session whoami: %s, want it to proceed", text)
+		t.Fatal("no tool_call_denied violation with reason tool_risk_denied in the audit log")
 	}
 	// An unknown tool keeps its "unknown tool" answer even for a
-	// suspect session — the fallback never changes what an
+	// suspect session — the escalation never changes what an
 	// unknown tool looks like.
-	r := e.callTool(t, e.mgdTok, "nosuch.tool", map[string]any{})
+	r = e.callTool(t, e.mgdTok, "nosuch.tool", map[string]any{})
 	if r.Error == nil || r.Error.Code != -32602 {
 		t.Errorf("suspect session unknown tool: got %+v, want RPC error -32602", r.Error)
 	}
@@ -1211,6 +1285,194 @@ func TestInjectionSuspectSessionToolFallback(t *testing.T) {
 	}
 	if text := resultText(t, e.callTool(t, e.byoaTok, "kb_search", map[string]any{"query": "考勤"})); !strings.Contains(text, "考勤") {
 		t.Fatalf("suspect byoa kb_search: %s, want it to proceed (internal cap)", text)
+	}
+}
+
+// F41 slice 1: the policy matrix at the call — deny, confirm and
+// allow, by risk and tier; and tools/list advertises each tool's
+// risk.
+func TestToolRiskMatrix(t *testing.T) {
+	e := setup(t)
+	// An external-risk REST tool: BYOA is denied outright, managed
+	// is suspended for confirmation (never contacted — the URL is
+	// unreachable on purpose).
+	e.st.WithLock(func(s *store.State) {
+		s.RESTTools["rt_send"] = &store.RESTTool{ID: "rt_send", Name: "send_notice",
+			Description: "send a notice", BaseURL: "http://127.0.0.1:1", Method: "POST", Path: "/hr/notice",
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{}}`),
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true, Risk: "external"}
+	})
+	r := e.callTool(t, e.byoaTok, "rest.send_notice", map[string]any{})
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("BYOA external call: got %+v, want RPC error -32004", r.Error)
+	}
+	found := false
+	for _, ev := range e.al.All() {
+		if ev.Action == "tool_call_denied" && ev.Detail["tool"] == "rest.send_notice" &&
+			ev.Detail["reason"] == "tool_risk_denied" && ev.Detail["risk"] == "external" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("external denial not audited with reason tool_risk_denied")
+	}
+	// Managed external: suspended, not executed.
+	r = e.callTool(t, e.mgdTok, "rest.send_notice", map[string]any{})
+	if r.Error != nil {
+		t.Fatalf("managed external call: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	if id := confirmationID(t, resultText(t, r)); id == "" {
+		t.Fatal("managed external call: no confirmation id")
+	}
+	// A managed write of internal arguments runs straight through.
+	text := resultText(t, e.callTool(t, e.mgdTok, "rest.fake_request", map[string]any{"employee_id": "chenjing", "days": 2}))
+	if !strings.Contains(text, `"status":"submitted"`) {
+		t.Fatalf("managed write: %s, want it to execute", text)
+	}
+	// ... but the same write carrying confidential arguments to an
+	// internal-only tool is blocked outright (the absolute data
+	// gate runs before the matrix — a call that can never execute
+	// must not be suspended for a confirmation first).
+	r = e.callTool(t, e.mgdTok, "rest.fake_request", map[string]any{"employee_id": "chenjing", "days": 2, "note": "XH-200"})
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("managed write with confidential args to internal-only tool: got %+v, want RPC error -32004", r.Error)
+	}
+	// ... while the same call against a confidential-cap write tool
+	// is suspended (the matrix sees the level: managed + write +
+	// confidential arguments needs a human).
+	e.st.WithLock(func(s *store.State) {
+		s.RESTTools["rt_conf_write"] = &store.RESTTool{ID: "rt_conf_write", Name: "conf_write",
+			Description: "confidential write", BaseURL: e.restURL, Method: "POST", Path: "/hr/leave-request",
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"},"days":{"type":"integer"},"note":{"type":"string"}}}`),
+			MaxDataLevel: store.LevelConfidential, MinTier: store.TierManaged, Enabled: true, Risk: "write"}
+	})
+	r = e.callTool(t, e.mgdTok, "rest.conf_write", map[string]any{"employee_id": "chenjing", "days": 2, "note": "XH-200"})
+	if r.Error != nil {
+		t.Fatalf("managed write with confidential args: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	if id := confirmationID(t, resultText(t, r)); id == "" {
+		t.Fatal("managed write with confidential args: no confirmation id")
+	}
+	// tools/list advertises the risk of each tool.
+	risks := e.listToolRisks(t, e.mgdTok)
+	for tool, want := range map[string]string{
+		"kb_search": "readonly", "whoami": "readonly",
+		"hr.leave_balance": "readonly", "ops.restart_service": "exec",
+		"rest.fake_balance": "readonly", "rest.fake_request": "write",
+		"rest.send_notice": "external",
+	} {
+		if risks[tool] != want {
+			t.Errorf("tools/list risk of %s: got %q, want %q", tool, risks[tool], want)
+		}
+	}
+}
+
+// F41 slice 1: the confirmation flow end to end — suspend, approve,
+// retry exactly once; deny and wrong-binding retries are refused.
+func TestToolRiskConfirmFlow(t *testing.T) {
+	e := setup(t)
+	// A BYOA-visible write tool against the fake REST server.
+	e.st.WithLock(func(s *store.State) {
+		s.RESTTools["rt_submit"] = &store.RESTTool{ID: "rt_submit", Name: "submit_request",
+			Description: "submit a leave request", BaseURL: e.restURL, Method: "POST", Path: "/hr/leave-request",
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"},"days":{"type":"integer"}},"required":["employee_id","days"]}`),
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true, Risk: "write"}
+	})
+	hdr := func(id string) map[string]string { return map[string]string{"X-AgentGate-Confirmation": id} }
+	args := map[string]any{"employee_id": "lixiaofeng", "days": 1}
+	// BYOA write: suspended, not executed.
+	r := e.callTool(t, e.byoaTok, "rest.submit_request", args)
+	if r.Error != nil {
+		t.Fatalf("BYOA write: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	id := confirmationID(t, resultText(t, r))
+	if id == "" {
+		t.Fatal("BYOA write: no confirmation id in the response")
+	}
+	// Re-issuing the same call reuses the same pending record.
+	r = e.callTool(t, e.byoaTok, "rest.submit_request", args)
+	if confirmationID(t, resultText(t, r)) != id {
+		t.Fatal("re-issued call must reuse the pending confirmation")
+	}
+	// Retrying with the header before approval is refused.
+	r = e.callToolHdr(t, e.byoaTok, "rest.submit_request", args, hdr(id))
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("retry before approval: got %+v, want RPC error -32004", r.Error)
+	}
+	// Approve, then the retry executes exactly once.
+	if _, ok := e.confirms.Approve(id, "admin"); !ok {
+		t.Fatal("approve: want ok")
+	}
+	text := resultText(t, e.callToolHdr(t, e.byoaTok, "rest.submit_request", args, hdr(id)))
+	if !strings.Contains(text, `"status":"submitted"`) {
+		t.Fatalf("approved retry: %s, want it to execute", text)
+	}
+	// A second retry with the same id is refused (exactly once).
+	r = e.callToolHdr(t, e.byoaTok, "rest.submit_request", args, hdr(id))
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("second retry: got %+v, want RPC error -32004", r.Error)
+	}
+	// Deny path: a fresh confirmation, denied, then the retry fails.
+	r = e.callTool(t, e.byoaTok, "rest.submit_request", map[string]any{"employee_id": "lixiaofeng", "days": 2})
+	id2 := confirmationID(t, resultText(t, r))
+	if id2 == "" || id2 == id {
+		t.Fatal("second call must get its own confirmation id")
+	}
+	if _, ok := e.confirms.Deny(id2, "admin"); !ok {
+		t.Fatal("deny: want ok")
+	}
+	r = e.callToolHdr(t, e.byoaTok, "rest.submit_request", map[string]any{"employee_id": "lixiaofeng", "days": 2}, hdr(id2))
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("retry after deny: got %+v, want RPC error -32004", r.Error)
+	}
+	// A confirmation bound to one call never authorizes another:
+	// approve days=3, retry with days=4.
+	r = e.callTool(t, e.byoaTok, "rest.submit_request", map[string]any{"employee_id": "lixiaofeng", "days": 3})
+	id3 := confirmationID(t, resultText(t, r))
+	if id3 == "" {
+		t.Fatal("third call: no confirmation id")
+	}
+	if _, ok := e.confirms.Approve(id3, "admin"); !ok {
+		t.Fatal("approve id3: want ok")
+	}
+	r = e.callToolHdr(t, e.byoaTok, "rest.submit_request", map[string]any{"employee_id": "lixiaofeng", "days": 4}, hdr(id3))
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("retry with different arguments: got %+v, want RPC error -32004", r.Error)
+	}
+}
+
+// F41 slice 1: a tool with no declared risk defaults to write
+// (strict) — for REST tools and for federated tools alike.
+func TestToolRiskUndeclaredDefaultsToWrite(t *testing.T) {
+	e := setup(t)
+	e.st.WithLock(func(s *store.State) {
+		s.RESTTools["rt_undeclared"] = &store.RESTTool{ID: "rt_undeclared", Name: "undeclared_request",
+			Description: "undeclared", BaseURL: e.restURL, Method: "POST", Path: "/hr/leave-request",
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{"employee_id":{"type":"string"},"days":{"type":"integer"}},"required":["employee_id","days"]}`),
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true}
+		// A federated upstream with no ToolRisks at all.
+		s.Upstreams["up_plain"] = &store.UpstreamServer{ID: "up_plain", Name: "plain", URL: e.upURL,
+			MaxDataLevel: store.LevelInternal, MinTier: store.TierBYOA, Enabled: true}
+	})
+	// REST, undeclared: BYOA write -> confirm; managed internal -> allow.
+	r := e.callTool(t, e.byoaTok, "rest.undeclared_request", map[string]any{"employee_id": "lixiaofeng", "days": 1})
+	if r.Error != nil {
+		t.Fatalf("undeclared BYOA: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	if id := confirmationID(t, resultText(t, r)); id == "" {
+		t.Fatal("undeclared BYOA: no confirmation id (want write default)")
+	}
+	text := resultText(t, e.callTool(t, e.mgdTok, "rest.undeclared_request", map[string]any{"employee_id": "chenjing", "days": 1}))
+	if !strings.Contains(text, `"status":"submitted"`) {
+		t.Fatalf("undeclared managed: %s, want it to execute", text)
+	}
+	// Federated, undeclared: BYOA write -> confirm.
+	r = e.callTool(t, e.byoaTok, "plain.leave_balance", map[string]any{})
+	if r.Error != nil {
+		t.Fatalf("undeclared federated BYOA: got RPC error %+v, want confirmation_required", r.Error)
+	}
+	if id := confirmationID(t, resultText(t, r)); id == "" {
+		t.Fatal("undeclared federated BYOA: no confirmation id (want write default)")
 	}
 }
 
