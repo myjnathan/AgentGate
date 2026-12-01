@@ -323,3 +323,175 @@ func TestEvaluateVersionPolicy(t *testing.T) {
 		t.Error("101 banned versions must fail policy validation")
 	}
 }
+
+func TestEvaluateConfigBaseline(t *testing.T) {
+	now := time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC)
+	base := Policy{AgentType: "dsh", RequireReport: true, ConfigAssertions: []ConfigAssertion{
+		{Key: "audit_enabled", Op: "eq", Value: "true"},
+		{Key: "model_endpoint", Op: "eq", Value: "https://gw.example/v1"},
+		{Key: "im_remote_enabled", Op: "eq", Value: "false"},
+	}}
+	full := map[string]string{
+		"audit_enabled": "true", "model_endpoint": "https://gw.example/v1",
+		"im_remote_enabled": "false",
+	}
+	// A matching report passes cleanly: no reasons, no unverified.
+	good := &Report{AgentType: "dsh", Version: "1.0.0", Config: full}
+	if v := EvaluateAt(good, base, now); v.Status != VerdictPass || len(v.Unverified) > 0 {
+		t.Errorf("matching config: got %+v, want clean pass", v)
+	}
+	// One failed key downgrades under the default disposition, and
+	// the failed key is named by the helper (the reason code alone
+	// does not say which key).
+	bad := &Report{AgentType: "dsh", Version: "1.0.0", Config: map[string]string{
+		"audit_enabled": "false", "model_endpoint": "https://gw.example/v1",
+		"im_remote_enabled": "false",
+	}}
+	if v := EvaluateAt(bad, base, now); v.Status != VerdictDowngraded || !hasReason(v, ReasonConfigAssertionFailed) {
+		t.Errorf("audit disabled: got %+v, want downgraded/config_assertion_failed", v)
+	}
+	if keys := ConfigFailedKeys(bad, base); len(keys) != 1 || keys[0] != "audit_enabled" {
+		t.Errorf("failed keys: got %v, want [audit_enabled]", keys)
+	}
+	// Two failed keys: still one reason code, both keys listed.
+	bad.Config["model_endpoint"] = "https://evil.example/v1"
+	if v := EvaluateAt(bad, base, now); v.Status != VerdictDowngraded {
+		t.Errorf("two failed keys: got %+v, want downgraded", v)
+	}
+	if keys := ConfigFailedKeys(bad, base); len(keys) != 2 || keys[0] != "audit_enabled" || keys[1] != "model_endpoint" {
+		t.Errorf("failed keys sorted: got %v, want [audit_enabled model_endpoint]", keys)
+	}
+	// "ne" means the value must differ: equal fails, different passes.
+	nePol := Policy{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{
+		{Key: "model_endpoint", Op: "ne", Value: "https://evil.example/v1"},
+	}}
+	evil := &Report{Version: "1.0.0", Config: map[string]string{"model_endpoint": "https://evil.example/v1"}}
+	if v := EvaluateAt(evil, nePol, now); v.Status != VerdictDowngraded {
+		t.Errorf("ne equal value: got %+v, want downgraded", v)
+	}
+	evil.Config["model_endpoint"] = "https://gw.example/v1"
+	if v := EvaluateAt(evil, nePol, now); v.Status != VerdictPass {
+		t.Errorf("ne different value: got %+v, want pass", v)
+	}
+	// An empty Op is "eq".
+	noOp := Policy{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{
+		{Key: "audit_enabled", Value: "true"},
+	}}
+	if v := EvaluateAt(bad, noOp, now); v.Status != VerdictDowngraded {
+		t.Errorf("empty op means eq: got %+v, want downgraded", v)
+	}
+	// No config at all: pass, but every asserted key is unverified
+	// — never a failure, never a downgrade. This is the old-agent
+	// path: a sidecar that predates config reporting is flagged,
+	// not failed.
+	old := &Report{AgentType: "dsh", Version: "1.0.0"}
+	if v := EvaluateAt(old, base, now); v.Status != VerdictPass || len(v.Unverified) != 3 {
+		t.Errorf("no config: got %+v, want pass with 3 unverified keys", v)
+	}
+	if keys := ConfigMissingKeys(old, base); len(keys) != 3 ||
+		keys[0] != "audit_enabled" || keys[1] != "im_remote_enabled" || keys[2] != "model_endpoint" {
+		t.Errorf("missing keys sorted: got %v", keys)
+	}
+	// A partial report: the reported key is judged, the rest are
+	// unverified. A failed key still downgrades while the missing
+	// ones stay unverified on the same verdict.
+	partial := &Report{AgentType: "dsh", Version: "1.0.0", Config: map[string]string{
+		"audit_enabled": "false",
+	}}
+	if v := EvaluateAt(partial, base, now); v.Status != VerdictDowngraded ||
+		!hasReason(v, ReasonConfigAssertionFailed) || len(v.Unverified) != 2 {
+		t.Errorf("partial report: got %+v, want downgraded + 2 unverified", v)
+	}
+	// Dispositions: observe/warn record the failure without
+	// downgrading (the heartbeat drift and live cut carry it);
+	// block_sensitive downgrades like the default.
+	for _, action := range []string{"observe", "warn"} {
+		p := base
+		p.ConfigAction = action
+		if v := EvaluateAt(bad, p, now); v.Status != VerdictPass || hasReason(v, ReasonConfigAssertionFailed) {
+			t.Errorf("action %s: got %+v, want pass without the reason", action, v)
+		}
+		// The failure is still discoverable for the heartbeat
+		// and approval-time merge, whatever the disposition.
+		if keys := ConfigFailedKeys(bad, p); len(keys) != 2 {
+			t.Errorf("action %s: failed keys got %v, want 2", action, keys)
+		}
+	}
+	block := base
+	block.ConfigAction = "block_sensitive"
+	if v := EvaluateAt(bad, block, now); v.Status != VerdictDowngraded || !hasReason(v, ReasonConfigAssertionFailed) {
+		t.Errorf("block_sensitive: got %+v, want downgraded", v)
+	}
+	if got := ConfigActionOrDefault(Policy{}); got != "downgrade" {
+		t.Errorf("empty config_action defaults to downgrade, got %q", got)
+	}
+	// No assertions: helpers are nil and evaluation is unaffected.
+	if keys := ConfigFailedKeys(good, Policy{}); keys != nil {
+		t.Errorf("no assertions: failed keys got %v, want nil", keys)
+	}
+	if keys := ConfigMissingKeys(good, Policy{}); keys != nil {
+		t.Errorf("no assertions: missing keys got %v, want nil", keys)
+	}
+	if keys := ConfigFailedKeys(nil, base); keys != nil {
+		t.Errorf("nil report: failed keys got %v, want nil", keys)
+	}
+	if keys := ConfigMissingKeys(nil, base); keys != nil {
+		t.Errorf("nil report: missing keys got %v, want nil", keys)
+	}
+}
+
+func TestConfigAssertionValidate(t *testing.T) {
+	// Unknown key: the registry is closed so a typo cannot
+	// silently never match.
+	if err := (Policy{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{
+		{Key: "audit_enable", Value: "true"}}}).Validate(); err == nil {
+		t.Error("unknown config key must fail policy validation")
+	}
+	// Bad op, duplicated key, bool value not true/false, empty
+	// string value, bad disposition.
+	bad := []Policy{
+		{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{{Key: "audit_enabled", Op: "gt", Value: "true"}}},
+		{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{
+			{Key: "audit_enabled", Value: "true"}, {Key: "audit_enabled", Value: "false"}}},
+		{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{{Key: "audit_enabled", Value: "yes"}}},
+		{AgentType: "dsh", ConfigAssertions: []ConfigAssertion{{Key: "model_endpoint", Value: ""}}},
+		{AgentType: "dsh", ConfigAction: "panic"},
+	}
+	for i, p := range bad {
+		if err := p.Validate(); err == nil {
+			t.Errorf("bad policy %d must fail validation", i)
+		}
+	}
+	many := Policy{AgentType: "dsh"}
+	for i := 0; i < 33; i++ {
+		many.ConfigAssertions = append(many.ConfigAssertions, ConfigAssertion{Key: "audit_enabled", Value: "true"})
+	}
+	if err := many.Validate(); err == nil {
+		t.Error("33 assertions must fail policy validation (dup keys also fail)")
+	}
+	good := Policy{AgentType: "dsh", ConfigAction: "warn", ConfigAssertions: []ConfigAssertion{
+		{Key: "audit_enabled", Value: "true"},
+		{Key: "model_endpoint", Op: "ne", Value: "https://evil.example/v1"},
+		{Key: "im_remote_enabled", Value: "false"},
+	}}
+	if err := good.Validate(); err != nil {
+		t.Errorf("valid config baseline must validate: %v", err)
+	}
+	// Report validation: key shape, value length, entry count.
+	if err := (Report{Config: map[string]string{"Audit_Enabled": "true"}}).Validate(); err == nil {
+		t.Error("uppercase config key must fail report validation")
+	}
+	if err := (Report{Config: map[string]string{"a-b": "true"}}).Validate(); err == nil {
+		t.Error("dash config key must fail report validation")
+	}
+	if err := (Report{Config: map[string]string{"audit_enabled": strings.Repeat("x", 257)}}).Validate(); err == nil {
+		t.Error("over-long config value must fail report validation")
+	}
+	big := Report{Config: map[string]string{}}
+	for i := 0; i < 33; i++ {
+		big.Config["key_"+string(rune('a'+i/26))+string(rune('a'+i%26))] = "v"
+	}
+	if err := big.Validate(); err == nil {
+		t.Error("33 config entries must fail report validation")
+	}
+}

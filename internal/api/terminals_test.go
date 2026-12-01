@@ -819,3 +819,167 @@ func TestTerminalHeartbeatVersionPolicy(t *testing.T) {
 		t.Fatalf("delete version policy: got %d", code)
 	}
 }
+
+// TestTerminalHeartbeatConfigBaseline covers the F40 slice 2 drift
+// cycle end to end: a config change is flagged within one
+// heartbeat, per key; fixing it clears the drift and the
+// disposition on the next heartbeat; an old heartbeat that reports
+// no config is unverified, never drifted.
+func TestTerminalHeartbeatConfigBaseline(t *testing.T) {
+	srv, _, adminSess, empSess := setupTokensAPI(t)
+
+	call := func(method, path, auth string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	mintToken := func(agent, tier string) string {
+		t.Helper()
+		_, start := call("POST", "/api/setup/device/start", "", map[string]any{"agent_type": agent, "tier": tier})
+		code, _ := start["code"].(string)
+		secret, _ := start["secret"].(string)
+		if s, _ := call("POST", "/api/device/approve", empSess, map[string]any{"code": code, "device_name": "test"}); s != 200 {
+			t.Fatalf("device approve: got %d", s)
+		}
+		_, poll := call("POST", "/api/setup/device/poll", "", map[string]any{"code": code, "secret": secret})
+		tok, _ := poll["token"].(string)
+		if tok == "" {
+			t.Fatalf("device poll returned no token: %v", poll)
+		}
+		return tok
+	}
+	hb := func(tok string, config map[string]any) (int, map[string]any) {
+		body := map[string]any{"version": "1.0.0",
+			"config_hash": "abababababababababababababababababababababababababababababababab",
+			"plugins":     []string{}, "guard_applied": true, "os": "linux"}
+		if config != nil {
+			body["config"] = config
+		}
+		return call("POST", "/api/terminals/heartbeat", tok, body)
+	}
+	hasCode := func(list []any, want string) bool {
+		for _, v := range list {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	term := func() map[string]any {
+		code, out := call("GET", "/api/terminals?agent_type=codex", adminSess, nil)
+		if code != 200 {
+			t.Fatalf("list terminals: got %d", code)
+		}
+		list, _ := out["terminals"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("terminals = %d, want 1 codex terminal", len(list))
+		}
+		m, _ := list[0].(map[string]any)
+		return m
+	}
+	fieldList := func(m map[string]any, key string) []any {
+		l, _ := m[key].([]any)
+		return l
+	}
+
+	tok := mintToken("codex", "byoa")
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex",
+			"config_assertions": []any{
+				map[string]any{"key": "audit_enabled", "op": "eq", "value": "true"},
+				map[string]any{"key": "im_remote_enabled", "op": "eq", "value": "false"},
+			},
+			"config_action": "downgrade"}); code != 200 {
+		t.Fatalf("create baseline policy: got %d", code)
+	}
+	// Audit off drifts within one heartbeat: reason + failed key +
+	// disposition in force, all in the same response.
+	code, out := hb(tok, map[string]any{"audit_enabled": "false", "im_remote_enabled": "false"})
+	if code != 200 {
+		t.Fatalf("heartbeat audit off: got %d %v", code, out)
+	}
+	reasons, _ := out["drift_reasons"].([]any)
+	if !hasCode(reasons, "config_assertion_failed") {
+		t.Fatalf("audit off drift = %v, want config_assertion_failed", reasons)
+	}
+	if !hasCode(out["config_drift"].([]any), "audit_enabled") {
+		t.Fatalf("audit off config_drift = %v, want [audit_enabled]", out["config_drift"])
+	}
+	if out["config_action"] != "downgrade" {
+		t.Fatalf("audit off config_action = %v, want downgrade", out["config_action"])
+	}
+	if m := term(); !hasCode(fieldList(m, "config_drift"), "audit_enabled") {
+		t.Fatalf("terminal record config = %v, want drift [audit_enabled]", m["config_drift"])
+	} else if act, _ := m["config_action"].(string); act != "downgrade" {
+		t.Fatalf("terminal record config_action = %q, want downgrade", act)
+	}
+	// Fixing the config clears drift and disposition on the next
+	// heartbeat (auto-remediation, no admin click).
+	code, out = hb(tok, map[string]any{"audit_enabled": "true", "im_remote_enabled": "false"})
+	if code != 200 {
+		t.Fatalf("heartbeat fixed: got %d %v", code, out)
+	}
+	if len(out["drift_reasons"].([]any)) != 0 || out["config_action"] != "" {
+		t.Fatalf("fixed heartbeat = %v, want clean", out)
+	}
+	if m := term(); len(fieldList(m, "config_drift")) != 0 {
+		t.Fatalf("terminal after fix = %v, want clean", m)
+	} else if act, _ := m["config_action"].(string); act != "" {
+		t.Fatalf("terminal after fix config_action = %q, want empty", act)
+	}
+	// An old heartbeat with no config: unverified keys, no drift,
+	// no disposition — flagged, not failed.
+	code, out = hb(tok, nil)
+	if code != 200 {
+		t.Fatalf("heartbeat no config: got %d %v", code, out)
+	}
+	if len(out["drift_reasons"].([]any)) != 0 || out["config_action"] != "" {
+		t.Fatalf("no-config heartbeat = %v, want no drift and no action", out)
+	}
+	unv, _ := out["config_unverified"].([]any)
+	if len(unv) != 2 || !hasCode(unv, "audit_enabled") || !hasCode(unv, "im_remote_enabled") {
+		t.Fatalf("no-config config_unverified = %v, want both keys", unv)
+	}
+	if m := term(); len(fieldList(m, "config_unverified")) != 2 {
+		t.Fatalf("terminal config_unverified = %v, want 2 keys", m["config_unverified"])
+	}
+	// Observe disposition still drifts (visible + alerted) but
+	// records the lighter rung on the terminal.
+	if code, _ := call("POST", "/api/attestation/policies", adminSess,
+		map[string]any{"agent_type": "codex",
+			"config_assertions": []any{
+				map[string]any{"key": "audit_enabled", "op": "eq", "value": "true"},
+			},
+			"config_action": "observe"}); code != 200 {
+		t.Fatalf("create observe policy: got %d", code)
+	}
+	code, out = hb(tok, map[string]any{"audit_enabled": "false"})
+	if code != 200 {
+		t.Fatalf("heartbeat observe: got %d %v", code, out)
+	}
+	reasons, _ = out["drift_reasons"].([]any)
+	if !hasCode(reasons, "config_assertion_failed") || out["config_action"] != "observe" {
+		t.Fatalf("observe heartbeat = %v, want drift + observe action", out)
+	}
+	if code, _ := call("DELETE", "/api/attestation/policies/codex", adminSess, nil); code != 200 {
+		t.Fatalf("delete baseline policy: got %d", code)
+	}
+}

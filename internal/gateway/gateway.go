@@ -645,8 +645,13 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// terminal, not the request, so neither the warn phase nor an
 	// F24 exception grant waives it (see the tier block below).
 	pluginAction := g.st.PluginActionFor(user.ID, tok.AgentType)
+	// F40 slice 2: the same ladder for a config-baseline
+	// disposition — a terminal whose config fails the baseline
+	// under downgrade/block_sensitive is treated as BYOA live,
+	// and a clean heartbeat lifts the cut without re-login.
+	configAction := g.st.ConfigActionFor(user.ID, tok.AgentType)
 	effTier := tok.Tier
-	if pluginpol.DowngradesTier(pluginAction) {
+	if pluginpol.DowngradesTier(pluginAction) || pluginpol.DowngradesTier(configAction) {
 		effTier = store.TierBYOA
 	}
 	// OpenTelemetry (F16): one server span per call, finished by a
@@ -807,6 +812,21 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 				Detail: d})
 			writeErr(w, http.StatusForbidden, "data_level_forbidden",
 				"this terminal is restricted by plugin policy ("+pluginAction+"); remove the violating plugin and wait for the next heartbeat")
+			return
+		}
+		// F40 slice 2: the same cut for a config-baseline
+		// disposition. The reason code differs (config_baseline)
+		// so operators can tell a config cut from a plugin cut;
+		// like the plugin cut, no exception grant waives it.
+		if pluginpol.DowngradesTier(configAction) {
+			ts.decision, ts.level = "block", level.String()
+			d := mergeDetail(detail, "reason", "config_baseline")
+			d["config_action"] = configAction
+			g.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+				Kind: "violation", Action: "model_call_blocked", Model: req.Model, DataLevel: level.String(), Decision: "block",
+				Detail: d})
+			writeErr(w, http.StatusForbidden, "data_level_forbidden",
+				"this terminal is restricted by config baseline ("+configAction+"); fix the config and wait for the next heartbeat")
 			return
 		}
 		if grant != nil {

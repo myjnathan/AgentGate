@@ -217,6 +217,12 @@ func submitAttestation(server, code, secret, agent, tier, version, plugins strin
 	report := map[string]any{
 		"version": version, "config_hash": cfgHash, "binary_hash": binHash,
 		"plugins": pluginList, "guard_applied": guard, "os": runtime.GOOS,
+		// F40 slice 2: the baseline key this tool can truthfully
+		// report — the model endpoint it is about to configure.
+		// The other baseline keys (audit/im-remote) are not
+		// agent-side settings this tool knows, so they stay
+		// unreported here and read as unverified, never failed.
+		"config": map[string]string{"model_endpoint": modelBase},
 	}
 	var out struct {
 		Verdict struct {

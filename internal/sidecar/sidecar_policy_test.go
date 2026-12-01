@@ -227,11 +227,12 @@ func TestHeartbeatSendsTerminalState(t *testing.T) {
 	}
 	waitFor(t, "heartbeat", func() bool { return gw.heartbeatCount() >= 1 })
 	var hb struct {
-		AgentType  string   `json:"agent_type"`
-		Version    string   `json:"version"`
-		Plugins    []string `json:"plugins"`
-		BinaryHash string   `json:"binary_hash"`
-		OS         string   `json:"os"`
+		AgentType  string            `json:"agent_type"`
+		Version    string            `json:"version"`
+		Plugins    []string          `json:"plugins"`
+		BinaryHash string            `json:"binary_hash"`
+		OS         string            `json:"os"`
+		Config     map[string]string `json:"config"`
 	}
 	if err := json.Unmarshal([]byte(gw.lastHeartbeat()), &hb); err != nil {
 		t.Fatal(err)
@@ -241,5 +242,35 @@ func TestHeartbeatSendsTerminalState(t *testing.T) {
 	}
 	if len(hb.BinaryHash) != 64 || hb.OS == "" {
 		t.Fatalf("heartbeat must carry binary hash and OS, got %+v", hb)
+	}
+	// F40 slice 2: the heartbeat carries the baseline config subset
+	// — audit on (heartbeats enabled), model endpoint is the
+	// gateway URL (the only egress), no IM remote channel.
+	if hb.Config["audit_enabled"] != "true" || hb.Config["im_remote_enabled"] != "false" {
+		t.Fatalf("bad heartbeat config: %v", hb.Config)
+	}
+	if hb.Config["model_endpoint"] == "" || !strings.HasPrefix(hb.Config["model_endpoint"], "http://127.0.0.1:") {
+		t.Fatalf("model_endpoint must be the gateway URL, got %q", hb.Config["model_endpoint"])
+	}
+}
+
+func TestConfigDetails(t *testing.T) {
+	// Heartbeats enabled: audit is on.
+	on, err := sidecar.New(sidecar.Config{GatewayURL: "http://127.0.0.1:8787"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := on.ConfigDetails(); got["audit_enabled"] != "true" || got["model_endpoint"] != "http://127.0.0.1:8787" || got["im_remote_enabled"] != "false" {
+		t.Fatalf("enabled: got %v", got)
+	}
+	// Heartbeats disabled: the sidecar reports audit off — the
+	// baseline can then fail it for audit_enabled instead of
+	// silently losing the heartbeat.
+	off, err := sidecar.New(sidecar.Config{GatewayURL: "http://127.0.0.1:8787", HeartbeatIntervalSecs: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := off.ConfigDetails(); got["audit_enabled"] != "false" {
+		t.Fatalf("disabled: audit_enabled got %q, want false", got["audit_enabled"])
 	}
 }
