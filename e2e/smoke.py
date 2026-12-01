@@ -1398,6 +1398,71 @@ def main():
     s, _ = call("/api/attestation/policies/codex", token=admin_tok, method="DELETE")
     check("F40 version policy deleted", s == 200)
 
+    # F40 slice 2: config baseline assertions — at login and on
+    # heartbeat. A failing key downgrades (default disposition);
+    # a missing key is unverified, never failed.
+    s, bp = call("/api/attestation/policies",
+                 {"agent_type": "codex",
+                  "config_assertions": [
+                      {"key": "audit_enabled", "op": "eq", "value": "true"},
+                      {"key": "model_endpoint", "op": "eq", "value": "https://gw.example/v1"},
+                      {"key": "im_remote_enabled", "op": "eq", "value": "false"}],
+                  "config_action": "downgrade", "require_report": True}, token=admin_tok)
+    check("F40 config baseline policy created",
+          s == 200 and len(bp.get("policy", {}).get("config_assertions", [])) == 3)
+    s, start40f = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40f = call("/api/setup/device/attest",
+                     {"code": start40f["code"], "secret": start40f["secret"],
+                      "report": {"version": "1.0.0", "config": {"audit_enabled": "true", "model_endpoint": "https://gw.example/v1", "im_remote_enabled": "false"}}})
+    check("F40 matching config attestation passes",
+          s == 200 and att40f.get("verdict", {}).get("status") == "pass"
+          and "unverified" not in att40f.get("verdict", {}))
+    s, start40g = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40g = call("/api/setup/device/attest",
+                     {"code": start40g["code"], "secret": start40g["secret"],
+                      "report": {"version": "1.0.0", "config": {"audit_enabled": "false", "model_endpoint": "https://gw.example/v1", "im_remote_enabled": "false"}}})
+    check("F40 audit-disabled attestation downgraded",
+          s == 200 and att40g.get("verdict", {}).get("status") == "downgraded"
+          and "config_assertion_failed" in att40g["verdict"].get("reasons", []))
+    s, start40h = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40h = call("/api/setup/device/attest",
+                     {"code": start40h["code"], "secret": start40h["secret"],
+                      "report": {"version": "1.0.0"}})
+    check("F40 no-config attestation passes with unverified keys",
+          s == 200 and att40h.get("verdict", {}).get("status") == "pass"
+          and len(att40h["verdict"].get("unverified", [])) == 3)
+    # Heartbeat: mint a managed token on a passing config, then a
+    # bad config drifts within one heartbeat and a fix clears it.
+    s, start40i = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att40i = call("/api/setup/device/attest",
+                     {"code": start40i["code"], "secret": start40i["secret"],
+                      "report": {"version": "1.0.0", "config": {"audit_enabled": "true", "model_endpoint": "https://gw.example/v1", "im_remote_enabled": "false"}}})
+    s, appr40i = call("/api/device/approve", {"code": start40i["code"], "device_name": "ci-smoke-f40b"}, token=admin_tok)
+    s, poll40i = call("/api/setup/device/poll", {"code": start40i["code"], "secret": start40i["secret"]})
+    tok40b = poll40i.get("token", "")
+    s, hb40b = call("/api/terminals/heartbeat",
+                    {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                     "config": {"audit_enabled": "false", "model_endpoint": "https://gw.example/v1", "im_remote_enabled": "false"},
+                     "guard_applied": True, "os": "linux"}, token=tok40b)
+    check("F40 config drift within one heartbeat",
+          s == 200 and "config_assertion_failed" in hb40b.get("drift_reasons", [])
+          and "audit_enabled" in hb40b.get("config_drift", [])
+          and hb40b.get("config_action") == "downgrade")
+    s, hb40c = call("/api/terminals/heartbeat",
+                    {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                     "config": {"audit_enabled": "true", "model_endpoint": "https://gw.example/v1", "im_remote_enabled": "false"},
+                     "guard_applied": True, "os": "linux"}, token=tok40b)
+    check("F40 fixed config clears drift and disposition",
+          s == 200 and hb40c.get("drift_reasons") == [] and hb40c.get("config_action") == "")
+    s, hb40d = call("/api/terminals/heartbeat",
+                    {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                     "guard_applied": True, "os": "linux"}, token=tok40b)
+    check("F40 old heartbeat without config is unverified not drifted",
+          s == 200 and hb40d.get("drift_reasons") == []
+          and len(hb40d.get("config_unverified", [])) == 3)
+    s, _ = call("/api/attestation/policies/codex", token=admin_tok, method="DELETE")
+    check("F40 config baseline policy deleted", s == 200)
+
     # F38: plugin policies. CRUD + validation, then the login
     # appraisal: an unlisted plugin downgrades a managed dsh login.
     s, ppl = call("/api/plugin/policies", token=admin_tok, method="GET")

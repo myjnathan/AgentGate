@@ -67,8 +67,11 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	var prevPluginAction string
 	var prevPluginReasons []string
 	var prevPluginUnknown []string
+	var prevConfigAction string
+	var prevConfigDrift []string
 	var pluginUnknown []string
 	var pluginActionChanged, pluginReasonsChanged, pluginUnknownChanged bool
+	var configActionChanged, configDriftChanged bool
 	isNew := false
 	a.st.WithLock(func(st *store.State) {
 		for _, t := range st.Terminals {
@@ -87,6 +90,8 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		prevPluginAction = rec.PluginAction
 		prevPluginReasons = append([]string(nil), rec.PluginReasons...)
 		prevPluginUnknown = append([]string(nil), rec.PluginUnknown...)
+		prevConfigAction = rec.ConfigAction
+		prevConfigDrift = append([]string(nil), rec.ConfigDrift...)
 		rec.Username = u.Username
 		rec.Department = u.Department
 		rec.Tier = tier
@@ -114,6 +119,37 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		// so the terminal list shows which agents are running
 		// against the upgrade clock. It never drifts or alerts.
 		rec.VersionWarnings = terminal.VersionWarnings(hb.Report(), st.AttestationPolicies[agentType])
+		// F40 slice 2: config baseline appraisal, per key. A
+		// failed assertion drifts whatever the disposition (the
+		// F38 plugin rule: observe still shows red), and the
+		// disposition in force is stored on the record so the
+		// gateway/MCP cut bites live; a compliant heartbeat
+		// clears it (auto-remediation). Unreported keys are
+		// stored as unverified — never a drift reason, never a
+		// downgrade — so old sidecars are flagged, not failed.
+		failedKeys := terminal.ConfigFailedKeys(hb.Report(), st.AttestationPolicies[agentType])
+		if len(failedKeys) > 0 && !containsString(rec.DriftReasons, attest.ReasonConfigAssertionFailed) {
+			rec.DriftReasons = append(rec.DriftReasons, attest.ReasonConfigAssertionFailed)
+		}
+		rec.ConfigDrift = failedKeys
+		if len(rec.ConfigDrift) == 0 {
+			rec.ConfigDrift = nil
+		}
+		rec.ConfigUnverified = terminal.ConfigMissingKeys(hb.Report(), st.AttestationPolicies[agentType])
+		if len(rec.ConfigUnverified) == 0 {
+			rec.ConfigUnverified = nil
+		}
+		newConfigAction := ""
+		if len(failedKeys) > 0 {
+			// failedKeys is non-empty only when a policy exists
+			// (ConfigFailedKeys returns nil for a nil policy).
+			newConfigAction = attest.ConfigActionOrDefault(*st.AttestationPolicies[agentType])
+		}
+		configActionChanged = newConfigAction != prevConfigAction
+		configDriftChanged = strings.Join(failedKeys, ",") != strings.Join(prevConfigDrift, ",")
+		if configActionChanged {
+			rec.ConfigAction = newConfigAction
+		}
 		// F38 slice 3: the terminal owner's approved plugin
 		// exceptions are honoured here, so a waived plugin stops
 		// drifting (and its disposition clears) until the
@@ -189,6 +225,12 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		if len(pluginUnknown) > 0 {
 			d["plugin_unknown"] = strings.Join(pluginUnknown, ",")
 		}
+		// F40 slice 2: the failed baseline keys (names only,
+		// never the reported values) so the alert carries which
+		// config items are off, not just the category code.
+		if len(rec.ConfigDrift) > 0 {
+			d["config_keys"] = strings.Join(rec.ConfigDrift, ",")
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_drift", Decision: "allow", Detail: d})
 	} else if !driftNow && driftWas {
@@ -211,6 +253,23 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 			"previous_action": prevPluginAction}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_plugin_remediated", Decision: "allow", Detail: d})
+	}
+	// F40 slice 2: config disposition transitions are audited on
+	// their own, mirroring the plugin disposition above — drift
+	// alone does not say which rung of the ladder is in force, and
+	// a terminal already drifted for other reasons would otherwise
+	// escalate silently. Remediation is recorded so the automatic
+	// lift is visible in the audit trail.
+	if rec.ConfigAction != "" && (configActionChanged || configDriftChanged) {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version,
+			"action": rec.ConfigAction, "keys": strings.Join(rec.ConfigDrift, ",")}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "terminal_config_action", Decision: "allow", Detail: d})
+	} else if rec.ConfigAction == "" && prevConfigAction != "" {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version,
+			"previous_action": prevConfigAction}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "terminal_config_remediated", Decision: "allow", Detail: d})
 	}
 	// Unknown plugins alone do not drift, so they get their own
 	// alertable event — unless this heartbeat already fired a
@@ -265,11 +324,21 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	if pluginUnknown == nil {
 		pluginUnknown = []string{}
 	}
+	configDrift := rec.ConfigDrift
+	if configDrift == nil {
+		configDrift = []string{}
+	}
+	configUnverified := rec.ConfigUnverified
+	if configUnverified == nil {
+		configUnverified = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"terminal_id": rec.ID, "status": rec.Status(now), "drift_reasons": drift,
 		"version_warnings": warnings,
 		"plugin_unknown":   pluginUnknown, "plugin_action": rec.PluginAction,
-		"last_seen": rec.LastSeen,
+		"config_drift": configDrift, "config_unverified": configUnverified,
+		"config_action": rec.ConfigAction,
+		"last_seen":     rec.LastSeen,
 		// The sidecar learns its server-authoritative tier here
 		// (backlog F42): a downgraded token tightens directory
 		// decisions on the endpoint without any config change.

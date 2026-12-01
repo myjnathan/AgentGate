@@ -975,6 +975,26 @@ func (s *Store) PluginActionFor(userID, agentType string) string {
 	return action
 }
 
+// ConfigActionFor returns the F40 slice 2 config-baseline
+// disposition currently in force for the terminal of (userID,
+// agentType) — "" when the terminal has none (no record, or a
+// clean latest heartbeat). The gateway and MCP server call it on
+// every request, so a disposition bites (and lifts on remediation)
+// without waiting for the next login. It is the exact parallel of
+// PluginActionFor, with the same rung names.
+func (s *Store) ConfigActionFor(userID, agentType string) string {
+	var action string
+	s.Read(func(st *State) {
+		for _, t := range st.Terminals {
+			if t.UserID == userID && t.AgentType == agentType {
+				action = t.ConfigAction
+				break
+			}
+		}
+	})
+	return action
+}
+
 // WithLock runs fn with exclusive access to the state.
 func (s *Store) WithLock(fn func(*State)) {
 	s.mu.Lock()

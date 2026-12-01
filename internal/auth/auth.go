@@ -419,6 +419,26 @@ func (s *Service) ApproveDeviceCode(code string, user *store.User, deviceName st
 				verdict.Status = attest.VerdictDowngraded
 			}
 		}
+		// F40 slice 2: config baseline appraisal, merged like the
+		// F38 plugin appraisal above — the reason is recorded
+		// whatever the disposition, but only downgrade /
+		// block_sensitive downgrade the token. Under observe/warn
+		// the login stays managed and the heartbeat drift (plus
+		// the live gateway/MCP cut) carries the finding.
+		// evaluateAttestation already downgrades for the
+		// downgrade/block_sensitive dispositions, so this merge
+		// is only observable for observe/warn (reason listed,
+		// verdict unchanged).
+		if pol, ok := st.AttestationPolicies[dc.AgentType]; ok && pol != nil {
+			if failed := attest.ConfigFailedKeys(dc.Attestation, *pol); len(failed) > 0 {
+				if !containsReason(verdict.Reasons, attest.ReasonConfigAssertionFailed) {
+					verdict.Reasons = append(verdict.Reasons, attest.ReasonConfigAssertionFailed)
+				}
+				if action := attest.ConfigActionOrDefault(*pol); action == "downgrade" || action == "block_sensitive" {
+					verdict.Status = attest.VerdictDowngraded
+				}
+			}
+		}
 		dc.AttestVerdict = verdict.Status
 		dc.AttestReasons = verdict.Reasons
 		issued = dc.Tier

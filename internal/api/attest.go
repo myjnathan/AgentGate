@@ -59,6 +59,19 @@ func (a *API) deviceAttest(w http.ResponseWriter, r *http.Request) {
 	if len(verdict.Warnings) > 0 {
 		detail["warnings"] = strings.Join(verdict.Warnings, ",")
 	}
+	// F40 slice 2: the failed / unreported baseline keys (names
+	// only, never the reported values) so the record says which
+	// config items are off, not just the category code.
+	a.st.Read(func(st *store.State) {
+		if pol := st.AttestationPolicies[agentType]; pol != nil {
+			if failed := attest.ConfigFailedKeys(&in.Report, *pol); len(failed) > 0 {
+				detail["config_failed_keys"] = strings.Join(failed, ",")
+			}
+		}
+	})
+	if len(verdict.Unverified) > 0 {
+		detail["config_unverified"] = strings.Join(verdict.Unverified, ",")
+	}
 	a.audit.Append(audit.Event{AgentType: agentType, Kind: "attestation",
 		Action: "attest_submit", Decision: decision, Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{"verdict": verdict})
@@ -103,6 +116,19 @@ func (a *API) upsertAttestationPolicy(w http.ResponseWriter, r *http.Request, u 
 	}
 	if p.MinVersionDeadline != nil {
 		detail["min_version_deadline"] = p.MinVersionDeadline.Format("2006-01-02T15:04:05Z07:00")
+	}
+	// F40 slice 2: the baseline keys and disposition (keys only —
+	// the expected values are admin config, and the audit need not
+	// carry them).
+	if len(p.ConfigAssertions) > 0 {
+		keys := make([]string, 0, len(p.ConfigAssertions))
+		for _, a := range p.ConfigAssertions {
+			keys = append(keys, a.Key)
+		}
+		detail["config_assertion_keys"] = strings.Join(keys, ",")
+	}
+	if p.ConfigAction != "" {
+		detail["config_action"] = p.ConfigAction
 	}
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: p.AgentType,
 		Kind: "admin", Action: "attestation_policy_upsert", Decision: "allow",

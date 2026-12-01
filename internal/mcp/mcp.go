@@ -185,7 +185,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// (downgrade / block_sensitive) is treated as BYOA for
 	// authorization — the copy leaves the stored token untouched,
 	// and every tier/level check below sees the effective tier.
-	if pluginpol.DowngradesTier(s.st.PluginActionFor(user.ID, tok.AgentType)) {
+	// F40 slice 2: the same ladder for a config-baseline
+	// disposition.
+	if pluginpol.DowngradesTier(s.st.PluginActionFor(user.ID, tok.AgentType)) ||
+		pluginpol.DowngradesTier(s.st.ConfigActionFor(user.ID, tok.AgentType)) {
 		cp := *tok
 		cp.Tier = store.TierBYOA
 		tok = &cp
@@ -337,8 +340,10 @@ func (s *Server) listTools(ctx context.Context, tok *store.APIToken, user *store
 	out := []toolDef{}
 	// F38 slice 2: a block_sensitive terminal loses the knowledge
 	// tools entirely, so they must not be advertised either (list
-	// and call agree, backlog F31).
-	knowledgeCut := pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType))
+	// and call agree, backlog F31). F40 slice 2: the same cut for
+	// a config-baseline block_sensitive disposition.
+	knowledgeCut := pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType)) ||
+		pluginpol.BlocksKnowledge(s.st.ConfigActionFor(user.ID, tok.AgentType))
 	for _, t := range tools {
 		if !s.builtinToolVisible(tok, t.Name) {
 			continue
@@ -650,11 +655,20 @@ func (s *Server) callTool(w http.ResponseWriter, ctx context.Context, req rpcReq
 	// entirely — company-knowledge tools are denied at every data
 	// level until the terminal remediates. (kb_get never reaches
 	// this check: it is managed-only and the effective tier is
-	// already BYOA, so the tier rule above denies it.)
-	if pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType)) && knowledgeTools[params.Name] {
+	// already BYOA, so the tier rule above denies it.) F40 slice
+	// 2: the same cut for a config-baseline block_sensitive
+	// disposition, audited under its own reason code so the two
+	// cuts stay distinguishable.
+	pluginCut := pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType))
+	configCut := pluginpol.BlocksKnowledge(s.st.ConfigActionFor(user.ID, tok.AgentType))
+	if (pluginCut || configCut) && knowledgeTools[params.Name] {
+		reason := "plugin_block_sensitive"
+		if configCut && !pluginCut {
+			reason = "config_block_sensitive"
+		}
 		s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
 			Kind: "violation", Action: "tool_call_denied", Decision: "block",
-			Detail: map[string]string{"tool": params.Name, "reason": "plugin_block_sensitive"}})
+			Detail: map[string]string{"tool": params.Name, "reason": reason}})
 		writeRPCError(w, req.ID, -32004, "request blocked by data policy")
 		return
 	}

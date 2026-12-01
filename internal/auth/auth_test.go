@@ -417,3 +417,91 @@ func TestApprovePluginPolicyDepartmentScope(t *testing.T) {
 		t.Fatalf("approve: issued=%v err=%v, want managed", issued, err)
 	}
 }
+
+// TestApproveConfigBaselineDowngrades covers the F40 slice 2 login
+// wiring: the config baseline appraisal merges into the verdict at
+// approval time, like the F38 plugin appraisal above. The
+// submit-time preview is Evaluate-only; the approval merge is what
+// records the reason under observe/warn.
+func TestApproveConfigBaselineDowngrades(t *testing.T) {
+	svc, st, user := newServiceWithUser(t, "alice", "demo12345")
+	st.WithLock(func(s *store.State) {
+		s.AttestationPolicies["dsh"] = &attest.Policy{
+			AgentType: "dsh", MinVersion: "1.0.0",
+			ConfigAssertions: []attest.ConfigAssertion{
+				{Key: "audit_enabled", Value: "true"},
+				{Key: "model_endpoint", Value: "https://gw.example/v1"},
+			},
+		}
+	})
+	approve := func(report attest.Report) (store.Tier, string, []string) {
+		t.Helper()
+		dc := svc.StartDeviceCode("dsh", store.TierManaged)
+		if _, err := svc.SubmitAttestation(dc.Code, dc.Secret, report); err != nil {
+			t.Fatalf("submit: %v", err)
+		}
+		_, issued, err := svc.ApproveDeviceCode(dc.Code, user, "laptop")
+		if err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		var verdict string
+		var reasons []string
+		st.Read(func(s *store.State) {
+			verdict = s.DeviceCodes[dc.Code].AttestVerdict
+			reasons = append([]string(nil), s.DeviceCodes[dc.Code].AttestReasons...)
+		})
+		return issued, verdict, reasons
+	}
+	good := attest.Report{Version: "1.0.0", GuardApplied: true, Config: map[string]string{
+		"audit_enabled": "true", "model_endpoint": "https://gw.example/v1"}}
+	bad := attest.Report{Version: "1.0.0", GuardApplied: true, Config: map[string]string{
+		"audit_enabled": "false", "model_endpoint": "https://gw.example/v1"}}
+
+	// Compliant config -> managed.
+	issued, verdict, _ := approve(good)
+	if issued != store.TierManaged || verdict != attest.VerdictPass {
+		t.Errorf("good config: issued=%v verdict=%v, want managed/pass", issued, verdict)
+	}
+	// Failed assertion + default (downgrade) action -> BYOA.
+	issued, verdict, reasons := approve(bad)
+	if issued != store.TierBYOA || verdict != attest.VerdictDowngraded {
+		t.Errorf("bad config: issued=%v verdict=%v, want byoa/downgraded", issued, verdict)
+	}
+	found := false
+	for _, r := range reasons {
+		if r == attest.ReasonConfigAssertionFailed {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("bad config: reasons %v, want config_assertion_failed", reasons)
+	}
+	// No config at all: unverified keys, but the login still passes
+	// — an old agent is flagged, not failed.
+	dc := svc.StartDeviceCode("dsh", store.TierManaged)
+	v, err := svc.SubmitAttestation(dc.Code, dc.Secret, attest.Report{Version: "1.0.0", GuardApplied: true})
+	if err != nil || v.Status != attest.VerdictPass || len(v.Unverified) != 2 {
+		t.Fatalf("no config: verdict=%+v err=%v, want pass + 2 unverified", v, err)
+	}
+	_, issued, err = svc.ApproveDeviceCode(dc.Code, user, "old laptop")
+	if err != nil || issued != store.TierManaged {
+		t.Fatalf("approve without config: issued=%v err=%v, want managed", issued, err)
+	}
+	// Observe action records the reason but does not downgrade.
+	st.WithLock(func(s *store.State) {
+		s.AttestationPolicies["dsh"].ConfigAction = "observe"
+	})
+	issued, verdict, reasons = approve(bad)
+	if issued != store.TierManaged || verdict != attest.VerdictPass {
+		t.Errorf("observe action: issued=%v verdict=%v, want managed/pass", issued, verdict)
+	}
+	found = false
+	for _, r := range reasons {
+		if r == attest.ReasonConfigAssertionFailed {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("observe action: reasons %v, want config_assertion_failed recorded", reasons)
+	}
+}

@@ -263,3 +263,71 @@ func TestPluginDispositionLiveCut(t *testing.T) {
 		t.Fatalf("remediated confidential: got %d %s, want 200 with XH-200", code, body)
 	}
 }
+
+// TestConfigDispositionLiveCut covers the F40 slice 2 ladder at the
+// model gateway: a managed token whose terminal is under a
+// config-baseline disposition is treated as BYOA live (no re-login
+// needed), and a clean terminal restores managed access. observe
+// records only. The audit reason is config_baseline, distinct from
+// the plugin_policy cut, so operators can tell the two apart.
+func TestConfigDispositionLiveCut(t *testing.T) {
+	e := setup(t)
+	// The managed token belongs to chenjing (dsh). Give her terminal
+	// a config disposition, as a violating heartbeat would.
+	var chenjing *store.User
+	e.st.Read(func(s *store.State) {
+		for _, u := range s.Users {
+			if u.Username == "chenjing" {
+				cp := *u
+				chenjing = &cp
+			}
+		}
+	})
+	setAction := func(action string) {
+		e.st.WithLock(func(s *store.State) {
+			s.Terminals["term_test"] = &terminal.Terminal{ID: "term_test", UserID: chenjing.ID,
+				Username: "chenjing", Department: chenjing.Department, AgentType: "dsh",
+				ConfigAction: action, ConfigDrift: []string{"audit_enabled"}}
+		})
+	}
+	// block_sensitive: confidential blocked even on a managed token;
+	// public traffic still flows.
+	setAction("block_sensitive")
+	code, body := e.chat(t, e.mgdTok, "mock-pro", "请分析 XH-200 项目的进展")
+	if code != 403 || !strings.Contains(body, "data_level_forbidden") {
+		t.Fatalf("block_sensitive confidential: got %d %s, want 403 data_level_forbidden", code, body)
+	}
+	code, _ = e.chat(t, e.mgdTok, "mock-eco", "你好，帮我写一封请假邮件")
+	if code != 200 {
+		t.Fatalf("block_sensitive public: got %d, want 200", code)
+	}
+	found := false
+	for _, ev := range e.al.All() {
+		if ev.Action == "model_call_blocked" && ev.Detail["reason"] == "config_baseline" &&
+			ev.Detail["config_action"] == "block_sensitive" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("want a config_baseline model_call_blocked audit event")
+	}
+	// downgrade: the same confidential cut (effective BYOA).
+	setAction("downgrade")
+	code, body = e.chat(t, e.mgdTok, "mock-pro", "请分析 XH-200 项目的进展")
+	if code != 403 || !strings.Contains(body, "data_level_forbidden") {
+		t.Fatalf("downgrade confidential: got %d %s, want 403", code, body)
+	}
+	// observe: no enforcement at all.
+	setAction("observe")
+	code, body = e.chat(t, e.mgdTok, "mock-pro", "请分析 XH-200 项目的进展")
+	if code != 200 || !strings.Contains(body, "XH-200") {
+		t.Fatalf("observe confidential: got %d %s, want 200 with XH-200", code, body)
+	}
+	// Remediation: clearing the disposition restores the managed
+	// token's confidential access without re-login.
+	setAction("")
+	code, body = e.chat(t, e.mgdTok, "mock-pro", "请分析 XH-200 项目的进展")
+	if code != 200 || !strings.Contains(body, "XH-200") {
+		t.Fatalf("remediated confidential: got %d %s, want 200 with XH-200", code, body)
+	}
+}

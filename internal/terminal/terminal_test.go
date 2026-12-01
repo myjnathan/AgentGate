@@ -216,3 +216,62 @@ func TestTerminalStatus(t *testing.T) {
 		t.Fatalf("want not drifted")
 	}
 }
+
+func TestConfigBaselineHelpers(t *testing.T) {
+	pol := &attest.Policy{AgentType: "dsh", RequireReport: true, ConfigAssertions: []attest.ConfigAssertion{
+		{Key: "audit_enabled", Op: "eq", Value: "true"},
+		{Key: "model_endpoint", Op: "eq", Value: "https://gw.example/v1"},
+	}}
+	if got := terminal.ConfigDriftReason(nil, nil); got != "" {
+		t.Fatalf("nil policy must mean no config drift, got %q", got)
+	}
+	// The heartbeat report carries Config through to the appraisal.
+	hb := terminal.Heartbeat{AgentType: "dsh", Version: "1.0.0",
+		Config:       map[string]string{"audit_enabled": "false", "model_endpoint": "https://gw.example/v1"},
+		GuardApplied: true}
+	rep := hb.Report()
+	if rep.Config["audit_enabled"] != "false" {
+		t.Fatalf("heartbeat report must carry config, got %v", rep.Config)
+	}
+	if got := terminal.ConfigFailedKeys(rep, pol); len(got) != 1 || got[0] != "audit_enabled" {
+		t.Fatalf("want failed [audit_enabled], got %v", got)
+	}
+	if got := terminal.ConfigMissingKeys(rep, pol); len(got) != 0 {
+		t.Fatalf("want no missing keys, got %v", got)
+	}
+	if got := terminal.ConfigDriftReason(rep, pol); got != attest.ReasonConfigAssertionFailed {
+		t.Fatalf("want drift reason %q, got %q", attest.ReasonConfigAssertionFailed, got)
+	}
+	// A report without Config: nothing fails, everything asserted
+	// is unverified, and there is no drift reason — the old-agent
+	// path is flagged, not failed.
+	old := (&terminal.Heartbeat{AgentType: "dsh", Version: "1.0.0", GuardApplied: true}).Report()
+	if got := terminal.ConfigFailedKeys(old, pol); len(got) != 0 {
+		t.Fatalf("old report must fail nothing, got %v", got)
+	}
+	if got := terminal.ConfigMissingKeys(old, pol); len(got) != 2 {
+		t.Fatalf("old report must miss 2 keys, got %v", got)
+	}
+	if got := terminal.ConfigDriftReason(old, pol); got != "" {
+		t.Fatalf("old report must not drift on config, got %q", got)
+	}
+	// A compliant report: no failed, no missing, no drift.
+	good := (&terminal.Heartbeat{AgentType: "dsh", Version: "1.0.0", GuardApplied: true,
+		Config: map[string]string{"audit_enabled": "true", "model_endpoint": "https://gw.example/v1"}}).Report()
+	if got := terminal.ConfigFailedKeys(good, pol); len(got) != 0 {
+		t.Fatalf("compliant report must fail nothing, got %v", got)
+	}
+	if got := terminal.ConfigMissingKeys(good, pol); len(got) != 0 {
+		t.Fatalf("compliant report must miss nothing, got %v", got)
+	}
+	// Heartbeat validation still accepts a config map (bounded by
+	// the report rules) and rejects a bad key.
+	if err := hb.Validate(); err != nil {
+		t.Fatalf("heartbeat with config must validate: %v", err)
+	}
+	badKey := hb
+	badKey.Config = map[string]string{"Bad-Key": "true"}
+	if err := badKey.Validate(); err == nil {
+		t.Error("heartbeat with a bad config key must fail validation")
+	}
+}

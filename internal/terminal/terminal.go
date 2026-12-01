@@ -281,9 +281,15 @@ type Heartbeat struct {
 	// authoritative for plugin appraisal, same as attest.Report.
 	Plugins       []string                `json:"plugins,omitempty"`
 	PluginDetails []attest.PluginEvidence `json:"plugin_details,omitempty"`
-	GuardApplied  bool                    `json:"guard_applied"`
-	OS            string                  `json:"os,omitempty"`
-	Offline       *OfflineSummary         `json:"offline,omitempty"`
+	// Config is the F40 slice 2 baseline subset of the sidecar's
+	// configuration (only the keys the platform's baseline
+	// constrains — see attest.KnownConfigKeys), reported by the
+	// sidecar itself. Old sidecars omit it entirely; the keys they
+	// do not report are unverified, never failed.
+	Config       map[string]string `json:"config,omitempty"`
+	GuardApplied bool              `json:"guard_applied"`
+	OS           string            `json:"os,omitempty"`
+	Offline      *OfflineSummary   `json:"offline,omitempty"`
 	// DirReads are the sidecar's file-read decisions since the last
 	// heartbeat (backlog F42): directory, level, decision — never
 	// file names or content. Capped at 100 per heartbeat; a sidecar
@@ -327,7 +333,8 @@ func (h Heartbeat) Validate() error {
 
 // Report converts the heartbeat into attestation evidence, so drift
 // is judged by exactly the same appraisal as the login-time report
-// (backlog F14). Plugin details ride along for the F38 appraisal.
+// (backlog F14). Plugin details ride along for the F38 appraisal;
+// Config rides along for the F40 slice 2 baseline appraisal.
 func (h Heartbeat) Report() *attest.Report {
 	return &attest.Report{
 		AgentType:     h.AgentType,
@@ -336,6 +343,7 @@ func (h Heartbeat) Report() *attest.Report {
 		BinaryHash:    h.BinaryHash,
 		Plugins:       h.Plugins,
 		PluginDetails: h.PluginDetails,
+		Config:        h.Config,
 		GuardApplied:  h.GuardApplied,
 		OS:            h.OS,
 	}
@@ -370,6 +378,42 @@ func VersionWarnings(report *attest.Report, policy *attest.Policy) []string {
 		return v.Warnings
 	}
 	return nil
+}
+
+// ConfigFailedKeys returns the sorted baseline assertion keys this
+// report fails (F40 slice 2), or nil when the policy has no
+// assertions. The keys are names only — never the reported values
+// — so they are safe to store on the terminal record and show in
+// the admin list.
+func ConfigFailedKeys(report *attest.Report, policy *attest.Policy) []string {
+	if policy == nil {
+		return nil
+	}
+	return attest.ConfigFailedKeys(report, *policy)
+}
+
+// ConfigMissingKeys returns the sorted baseline assertion keys
+// this report does not carry (F40 slice 2): unverified evidence,
+// not a failure. Old sidecars that predate config reporting show
+// every asserted key here until they upgrade.
+func ConfigMissingKeys(report *attest.Report, policy *attest.Policy) []string {
+	if policy == nil {
+		return nil
+	}
+	return attest.ConfigMissingKeys(report, *policy)
+}
+
+// ConfigDriftReason returns the config drift code when the report
+// fails any baseline assertion, or "" when it fails none. Drift is
+// recorded whatever the disposition — the F38 plugin rule: even an
+// observe-only finding is visible (red + alerted) so the admin
+// sees it; the disposition decides only what is enforced (see
+// ConfigAction on the record).
+func ConfigDriftReason(report *attest.Report, policy *attest.Policy) string {
+	if len(ConfigFailedKeys(report, policy)) > 0 {
+		return attest.ReasonConfigAssertionFailed
+	}
+	return ""
 }
 
 // OnlineWindow is how recently a terminal must have reported to
@@ -421,6 +465,26 @@ type Terminal struct {
 	// version is fine or when the appraisal already downgrades
 	// (in which case DriftReasons carries the reason instead).
 	VersionWarnings []string `json:"version_warnings,omitempty"`
+	// ConfigDrift lists the baseline assertion keys the latest
+	// heartbeat fails (F40 slice 2) — key names only, never the
+	// reported values. Empty when the config matches the baseline
+	// or the policy asserts nothing.
+	ConfigDrift []string `json:"config_drift,omitempty"`
+	// ConfigUnverified lists the baseline assertion keys the latest
+	// heartbeat does not report (F40 slice 2): old sidecars that
+	// predate config reporting, or a partial report. Never a
+	// failure on its own — the admin sees which terminals cannot
+	// yet be judged on the baseline.
+	ConfigUnverified []string `json:"config_unverified,omitempty"`
+	// ConfigAction is the F40 slice 2 disposition currently in
+	// force for this terminal ("" = none): observe / warn /
+	// downgrade / block_sensitive, from the attestation policy's
+	// config_action. A later heartbeat that reports a compliant
+	// config clears it (auto-remediation, same as the F38 plugin
+	// disposition); the gateway and MCP server read it on every
+	// call, so the disposition bites (and lifts) without waiting
+	// for the next login.
+	ConfigAction string `json:"config_action,omitempty"`
 	// PluginAction is the F38 disposition currently in force for
 	// this terminal ("" = none): observe / warn / downgrade /
 	// block_sensitive, set by the latest heartbeat's plugin

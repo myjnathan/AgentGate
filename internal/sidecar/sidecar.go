@@ -454,6 +454,26 @@ func (s *Server) Stop() {
 	s.stopOnce.Do(func() { close(s.done) })
 }
 
+// ConfigDetails reports the sidecar's own baseline config values
+// (backlog F40 slice 2): only the keys the platform's baseline
+// constrains (see attest.KnownConfigKeys), never a full config
+// dump. audit_enabled is whether heartbeats are on — the sidecar
+// audits by reporting, so a disabled heartbeat is a disabled
+// audit; model_endpoint is the gateway URL, the only egress this
+// daemon ever dials; im_remote_enabled is false — ag-guard opens
+// no IM remote channel.
+func (s *Server) ConfigDetails() map[string]string {
+	audit := "true"
+	if s.heartbeatEvery <= 0 {
+		audit = "false"
+	}
+	return map[string]string{
+		"audit_enabled":     audit,
+		"model_endpoint":    s.cfg.GatewayURL,
+		"im_remote_enabled": "false",
+	}
+}
+
 // ConfigHash is the SHA-256 of the sidecar's effective configuration
 // (gateway URL + enforced word lists + dry-run + agent type +
 // plugins + agent tier + directory bindings), the value heartbeats
@@ -639,6 +659,7 @@ func (s *Server) sendHeartbeat() error {
 		ConfigHash:   s.ConfigHash(),
 		BinaryHash:   s.binaryHash,
 		Plugins:      s.cfg.Plugins,
+		Config:       s.ConfigDetails(),
 		GuardApplied: true,
 		OS:           runtime.GOOS,
 		Offline:      s.offlineSummary(),
