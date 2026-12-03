@@ -98,6 +98,9 @@ func FromEvent(ev audit.Event) (Alert, bool) {
 	case ev.Kind == "terminal" && ev.Action == "terminal_dir_read_denied":
 		a.Severity = "warning"
 		a.Title = "受管通道目录读取被拒（目录密级高于 Agent 等级）"
+	case ev.Kind == "terminal" && ev.Action == "shadow_agent_detected":
+		a.Severity = "warning"
+		a.Title = "发现未受管 Agent（影子 AI）"
 	case ev.Kind == "exception" && ev.Action == "exception_requested":
 		a.Severity = "warning"
 		a.Title = "收到高密级调用例外申请"

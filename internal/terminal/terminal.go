@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/myjnathan/agentgate/internal/attest"
+	"github.com/myjnathan/agentgate/internal/shadow"
 )
 
 // Data levels, ordered low to high (same order as store.DataLevel;
@@ -296,6 +297,13 @@ type Heartbeat struct {
 	// with more pending reads reports the oldest 100 and keeps the
 	// rest for the next heartbeat.
 	DirReads []DirReadEvent `json:"dir_reads,omitempty"`
+	// Shadow is the F43 slice 1 shadow-AI report: agents the
+	// sidecar found on its own machine (install/state traces and
+	// running processes). Only type, version and evidence kind —
+	// never paths or anything the scan touched. Capped at 32
+	// entries; the server normalizes (dedupe + sort) before
+	// storing.
+	Shadow []shadow.DetectedAgent `json:"shadow_agents,omitempty"`
 }
 
 // Validate checks a heartbeat's shape, reusing the attestation
@@ -327,6 +335,9 @@ func (h Heartbeat) Validate() error {
 		if err := e.Validate(); err != nil {
 			return err
 		}
+	}
+	if err := shadow.ValidateList(h.Shadow); err != nil {
+		return err
 	}
 	return nil
 }
@@ -507,6 +518,13 @@ type Terminal struct {
 	// if any, and when the platform received it.
 	LastOfflineAudit *OfflineSummary `json:"last_offline_audit,omitempty"`
 	LastOfflineAt    *time.Time      `json:"last_offline_at,omitempty"`
+	// ShadowAgents is the latest heartbeat's shadow-AI report
+	// (backlog F43 slice 1): agents detected on this machine that
+	// are not necessarily enrolled. The unmanaged view (GET
+	// /api/shadow-agents) derives from here; the record is replaced
+	// on every heartbeat, so an uninstalled agent disappears and
+	// an enrolled agent stops counting as unmanaged.
+	ShadowAgents []shadow.DetectedAgent `json:"shadow_agents,omitempty"`
 }
 
 // Status derives freshness from the last heartbeat's age.

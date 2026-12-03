@@ -12,6 +12,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/audit"
 	"github.com/myjnathan/agentgate/internal/exception"
 	"github.com/myjnathan/agentgate/internal/pluginpol"
+	"github.com/myjnathan/agentgate/internal/shadow"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
 )
@@ -69,6 +70,8 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	var prevPluginUnknown []string
 	var prevConfigAction string
 	var prevConfigDrift []string
+	var prevShadow []shadow.DetectedAgent
+	var newShadow []shadow.DetectedAgent
 	var pluginUnknown []string
 	var pluginActionChanged, pluginReasonsChanged, pluginUnknownChanged bool
 	var configActionChanged, configDriftChanged bool
@@ -92,6 +95,7 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		prevPluginUnknown = append([]string(nil), rec.PluginUnknown...)
 		prevConfigAction = rec.ConfigAction
 		prevConfigDrift = append([]string(nil), rec.ConfigDrift...)
+		prevShadow = append([]shadow.DetectedAgent(nil), rec.ShadowAgents...)
 		rec.Username = u.Username
 		rec.Department = u.Department
 		rec.Tier = tier
@@ -108,6 +112,27 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		rec.OS = hb.OS
 		rec.LastSeen = now
 		rec.HeartbeatCount++
+		// F43 slice 1: the latest shadow-AI scan replaces the
+		// stored one (normalized: deduped + sorted). An agent
+		// that was uninstalled stops being reported and drops
+		// out; first sightings of unmanaged agents are collected
+		// below for the discovery audit event. The record itself
+		// is already in st.Terminals here, so a detection of the
+		// enrolled agent type counts as managed by construction.
+		rec.ShadowAgents = shadow.Normalize(hb.Shadow)
+		if len(rec.ShadowAgents) == 0 {
+			rec.ShadowAgents = nil
+		}
+		prevIDs := map[string]bool{}
+		for _, d := range prevShadow {
+			prevIDs[d.AgentID] = true
+		}
+		for _, d := range rec.ShadowAgents {
+			if prevIDs[d.AgentID] || isManagedAgent(st, u.ID, d.AgentID) {
+				continue
+			}
+			newShadow = append(newShadow, d)
+		}
 		// Drift is judged by the F14 appraisal policy for this
 		// agent type (nil policy = no appraisal, no drift), plus
 		// the F38 plugin appraisal — the same evaluation login
@@ -206,6 +231,21 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		}
 	})
 	_ = a.st.Save()
+	// F43 slice 1: first sighting of an unmanaged agent on this
+	// machine is audited (the discovery signal); the heartbeat
+	// itself is not audited, and re-reports of a known detection
+	// are not re-audited. Managed detections (the enrolled agent
+	// itself, or an agent with an enrolled record for this user)
+	// are routine and stay out of the audit log.
+	for _, d := range newShadow {
+		det := map[string]string{"agent_type": agentType, "shadow_agent": d.AgentID,
+			"agent_name": d.Name, "evidence": d.Evidence}
+		if d.Version != "" {
+			det["version"] = d.Version
+		}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "shadow_agent_detected", Decision: "allow", Detail: det})
+	}
 	// Audit only transitions and backfills, never the heartbeat
 	// itself: a heartbeat per minute per terminal would drown the
 	// log, and the record already carries the latest state.
