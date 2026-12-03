@@ -584,6 +584,20 @@ func main() {
 	}
 	go backupSvc.RunPeriodic(context.Background())
 
+	// Key lifecycle reminders (backlog F44 slice 1): channel keys
+	// with an expiry date get a graded reminder (30 / 7 / 1 days,
+	// then expired) through the F5 alert channel. Checked once at
+	// startup and hourly after that; a manual run is available at
+	// POST /api/keylife/check.
+	go func() {
+		rest.CheckKeyLife(time.Now())
+		tk := time.NewTicker(time.Hour)
+		defer tk.Stop()
+		for range tk.C {
+			rest.CheckKeyLife(time.Now())
+		}
+	}()
+
 	mux := http.NewServeMux()
 	mux.Handle("/", webui.Handler())
 	rest.Register(mux)

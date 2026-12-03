@@ -331,11 +331,20 @@ type DeviceCode struct {
 // (F1), the disabled state is runtime-only (json:"-"): a restart
 // re-enables keys and the gateway re-proves them against the upstream.
 type ChannelKey struct {
-	Enc            string    `json:"enc,omitempty"`
-	Masked         string    `json:"masked"`
-	Disabled       bool      `json:"-"`
-	DisabledReason string    `json:"-"`
-	DisabledAt     time.Time `json:"-"`
+	Enc    string `json:"enc,omitempty"`
+	Masked string `json:"masked"`
+	// ExpiresAt is the admin-set expiry date of this upstream key
+	// (backlog F44); nil means the key never expires. CreatedAt is
+	// when the key was added, for the key asset view. ReminderLevel
+	// is the highest expiry-reminder level already alerted for this
+	// key ("30d" | "7d" | "1d" | "expired"); it dedups reminders
+	// across restarts and repeated sweeps.
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at,omitempty"`
+	ReminderLevel  string     `json:"reminder_level,omitempty"`
+	Disabled       bool       `json:"-"`
+	DisabledReason string     `json:"-"`
+	DisabledAt     time.Time  `json:"-"`
 }
 
 // ModelPrice is the per-model price of one channel, in USD per

@@ -411,6 +411,40 @@ def main():
     check("webhook receives structured alert without sensitive text", alert_ok)
     s, tst = call("/api/alerts/webhooks/" + wh.get("id", "") + "/test", {}, token=admin_tok, method="POST")
     check("webhook test endpoint delivers", s == 200 and tst.get("delivered") is True)
+    # F44 slice 1: channel-key expiry reminders. A key expiring in 5
+    # days is urgent; the manual sweep must deliver exactly one
+    # channel_key_expiring alert (7d level), and a second sweep none.
+    import datetime as _dt
+    exp5 = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    s, exp_ch = call("/api/channels",
+                     {"name": "expiring-mock", "base_url": "https://llm.example.invalid/v1",
+                      "api_key": "sk-smoke-expiring", "models": ["mock-eco"],
+                      "key_expires_at": exp5}, token=alogin["session"])
+    check("channel with expiring key created", s == 201 and exp_ch.get("id", "").startswith("ch_"))
+    s, chans = call("/api/channels", token=alogin["session"], method="GET")
+    exp_row = [c for c in chans.get("channels", []) if c.get("id") == exp_ch.get("id")]
+    check("expiring key listed as urgent with days_left",
+          len(exp_row) == 1 and len(exp_row[0].get("keys", [])) == 1
+          and exp_row[0]["keys"][0].get("status") == "urgent"
+          and exp_row[0]["keys"][0].get("days_left") == 5)
+    n_before = len(received)
+    s, sweep = call("/api/keylife/check", {}, token=alogin["session"], method="POST")
+    check("keylife sweep reminds once", s == 200 and sweep.get("reminded") == 1)
+    for _ in range(100):
+        if len(received) > n_before:
+            break
+        _time.sleep(0.1)
+    keylife_ok = False
+    for raw in received[n_before:]:
+        try:
+            p = json.loads(raw)
+            if p.get("action") == "channel_key_expiring" and p.get("severity") == "warning":
+                keylife_ok = True
+        except json.JSONDecodeError:
+            pass
+    check("webhook receives channel_key_expiring alert", keylife_ok)
+    s, sweep2 = call("/api/keylife/check", {}, token=alogin["session"], method="POST")
+    check("second keylife sweep is quiet", s == 200 and sweep2.get("reminded") == 0)
     # NOTE: do not shut the receiver down here. Later sections keep
     # delivering alerts to this webhook (F6 tool_call_denied, F14
     # attest_downgrade); shutting it down early leaves the dispatcher
