@@ -83,6 +83,20 @@ func FromEvent(ev audit.Event) (Alert, bool) {
 	case ev.Kind == "channel" && ev.Action == "channel_key_disabled":
 		a.Severity = "warning"
 		a.Title = "渠道密钥失效已自动摘除"
+	case ev.Kind == "keylife" && ev.Action == "channel_key_expiring":
+		// F44: a channel key is approaching (or past) its admin-set
+		// expiry date. An expired key is critical — the channel is
+		// about to lose its last working credential — while an
+		// upcoming expiry is a warning. The reminder itself never
+		// disables the key: F44 forbids cutting service on expiry,
+		// the admin must rotate or extend it first.
+		if ev.Detail["level"] == "expired" {
+			a.Severity = "critical"
+			a.Title = "渠道密钥已过期"
+		} else {
+			a.Severity = "warning"
+			a.Title = "渠道密钥即将到期"
+		}
 	case ev.Kind == "budget" && ev.Action == "budget_threshold":
 		a.Severity = "warning"
 		a.Title = "部门月度预算将达上限"

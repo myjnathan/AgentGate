@@ -653,6 +653,7 @@
           <div class="wide"><label class="f">Base URL</label><input id="chUrl" placeholder="https://api.example.com/v1"></div>
           <div class="wide"><label class="f">API Key</label><input id="chKey" type="password" placeholder="sk-…"></div>
           <div><label class="f" data-i18n="models">模型（逗号分隔）</label><input id="chModels" placeholder="mock-pro, mock-eco"></div>
+          <div><label class="f" data-i18n="keyExpiry">密钥到期</label><input id="chKeyExpires" type="date"></div>
           <div><label class="f" data-i18n="maxLevel">最高数据等级</label><select id="chLevel"><option value="public">public</option><option value="internal" selected>internal</option><option value="confidential">confidential</option><option value="secret">secret</option></select></div>
           <div><label class="f" data-i18n="trustType">信任类型</label><select id="chTrust"><option value="signed_cloud" data-i18n="trustSigned">signed_cloud（签约云）</option><option value="dedicated_cloud" data-i18n="trustDedicated">dedicated_cloud（专有云 / VPC）</option><option value="local_model" data-i18n="trustLocal">local_model（本地小模型）</option></select></div>
           <div class="wide"><label class="f" data-i18n="pricingL">单价（JSON，USD / 每百万 Token）</label><input id="chPricing" placeholder='{"mock-pro":{"input_per_million":2.5,"output_per_million":10}}'></div>
@@ -661,12 +662,13 @@
         <div class="row"><button class="btn" onclick="addChannel()" data-i18n="addBtn">添加</button><span id="chMsg" class="msg"></span></div>
       </div>
       <div class="card"><h3 data-i18n="channelList">渠道列表</h3>
-        <div class="tableWrap"><table id="channels"><thead><tr><th data-i18n="name">名称</th><th data-i18n="models">模型</th><th data-i18n="pricing">单价</th><th data-i18n="maxLevel">最高数据等级</th><th data-i18n="trustType">信任类型</th><th>Key</th><th data-i18n="health">健康</th></tr></thead><tbody></tbody></table></div>
+        <div class="tableWrap"><table id="channels"><thead><tr><th data-i18n="name">名称</th><th data-i18n="models">模型</th><th data-i18n="pricing">单价</th><th data-i18n="maxLevel">最高数据等级</th><th data-i18n="trustType">信任类型</th><th>Key</th><th data-i18n="keyExpiry">密钥到期</th><th data-i18n="health">健康</th></tr></thead><tbody></tbody></table></div>
       </div>
       <div class="card"><h3 data-i18n="manageKeys">管理渠道密钥</h3>
         <div class="formGrid">
           <div><label class="f" data-i18n="channel">渠道</label><select id="keyCh"></select></div>
           <div class="wide"><label class="f">API Key</label><input id="keyNew" type="password" placeholder="sk-…"></div>
+          <div><label class="f" data-i18n="keyExpiry">密钥到期</label><input id="keyExpires" type="date"></div>
         </div>
         <div class="row"><button class="btn" onclick="addKey()" data-i18n="addKey">添加密钥</button><span id="keyMsg" class="msg"></span></div>
         <p class="hint" data-i18n="keysHint">同一渠道可配多把上游密钥，网关按轮询分摊调用；上游返回 401 的密钥会自动摘除并告警，管理员也可在此停用 / 恢复 / 删除。密钥只显示后四位，永不回显。</p>
@@ -982,7 +984,8 @@ const I18N = {
     name:"名称",models:"模型",maxLevel:"最高数据等级",trustType:"信任类型",health:"健康",addBtn:"添加",
     pricing:"单价",pricingL:"单价（JSON，USD / 每百万 Token）",unpriced:"未定价",
     manageKeys:"管理渠道密钥",chVendor:"厂商预设",dlpwordsTitle:"DLP 词表",dlpwordsDesc:"违禁词与企业敏感词：改动即时生效、无需重启；变更记入审计（只记数量，不记词本身）。",dlpBanned:"违禁词",dlpBannedDesc:"命中即拦截调用。",dlpCustom:"企业敏感词",dlpCustomDesc:"命中即按机密级处理：自带级拦截、受管级脱敏后上云。",dlpAdd:"添加",dlpWordPh:"输入词…",dlpSrc_env:"环境变量",dlpSrc_template:"模板",dlpSrc_manual:"手动",dlpHint:"说明：环境变量仍是全新安装的默认值；一旦在本页改过某张表，该表即以本页为准、重启后不变。MCP 工具侧的检测器只在启动时建成，词表改动需重启才对 MCP 生效。",addKey:"添加密钥",keyDisabled:"已停用",enable:"启用",disable:"停用",
-    keysHint:"同一渠道可配多把上游密钥，网关按轮询分摊调用；上游返回 401 的密钥会自动摘除并告警，管理员也可在此停用 / 恢复 / 删除。密钥只显示后四位，永不回显。",
+    keysHint:"同一渠道可配多把上游密钥，网关按轮询分摊调用；上游返回 401 的密钥会自动摘除并告警，管理员也可在此停用 / 恢复 / 删除。密钥只显示后四位，永不回显。密钥可设到期日，到期前 30 / 7 / 1 天与过期时各提醒一次（管理台与告警通道）；提醒不等同于停用，到期后仍可用，须管理员轮换或延期。",
+    keyExpiry:"密钥到期",keyNoExpiry:"无到期日",keyExpiringSoon:"即将到期",keyExpired:"已过期",keySetExpiry:"设到期日",keyExpiryTitle:"设置密钥到期日",keyExpiryBody:"输入到期日期（YYYY-MM-DD），留空清除到期日。设新日期后提醒从 30 天档重新开始。",
     semReviewTitle:"语义复核",semReviewDesc:"规则 DLP 之上的第二层语义研判：本地样本匹配识别越狱 / 诱导 / 伪装 / 拆分外发等风险意图；可选的深层调用自托管审核小模型（Qwen3Guard 式）。绝密内容永不送审，复核先脱敏再送审。",semReviewPolicy:"复核策略",semReviewEnabled:"启用语义复核",semReviewThreshold:"样本相似度阈值（0–1）",semReviewTimeout:"深层复核超时（毫秒）",semReviewControversial:"深层「有争议」处置",semReviewDeep:"深层复核（自托管审核小模型）",semReviewDeepChannel:"深层复核渠道",semReviewDeepModel:"审核模型",semReviewSamples:"风险样本库",semReviewCategory:"类别",semReviewSampleText:"样本内容",semReviewAction:"处置",semReviewHint:"样本匹配在本地完成，不调模型、不出站；判定（命中样本、相似度、判定来源）写入审计。深层复核走配置渠道的分级路由，绝密内容永不送审；超时与深层故障默认保守处置：机密以上拦截、低密级告警放行。关闭本层后网关行为与此前完全一致。",injPolicy:"注入防护策略",injEnabled:"启用注入防护",injMode:"命中处置",injObserve:"仅记录",injSemantic:"启用语义路",injSemanticThreshold:"语义相似度阈值（0–1）",injHint:"按消息来源打标（用户直输 / 工具返回 / 模型回显），非用户内容默认只作数据、不作指令；规则路识别改写指令、越狱、窃取系统提示词、外发、隐藏与编码藏指令等写法，判定（来源、规则、严重度）写入审计，不含请求原文。高严重度命中在机密以上默认拦截，仅记录模式永不拦截。语义路对规则未命中的非用户内容做样本匹配，必要时复用语义复核的深层审核端点；任一路在非用户内容上命中后，该会话 30 分钟内不得调用机密级工具。关闭本层后网关行为与此前完全一致。",
     autoRouteTitle:"智能路由",autoRouteDesc:"客户端请求 model=auto 时，网关按请求复杂度在简单（便宜）与复杂（强）两个模型组之间选路；分级约束永远优先，复杂度只在合规渠道集合内做成本优化。",autoRoutePolicy:"路由策略",autoRouteEnabled:"启用智能路由",autoRouteThreshold:"样本相似度阈值（0–1）",autoRouteSimpleGroup:"简单模型组（便宜，逗号分隔）",autoRouteComplexGroup:"复杂模型组（强，逗号分隔）",autoRouteSamples:"复杂度样本库",autoRouteTier:"层级",autoRouteSampleText:"样本内容",autoRouteHint:"先按样本匹配判定复杂度（样本未命中时按长度 / 轮次 / 工具调用规则兜底）；每组按顺序选第一个有合规渠道的模型，某层无合规渠道时回落到另一层，判定（层级、来源、置信度、回落）写入审计。关闭后 model=auto 不再可用。",
     foldersTitle:"文件夹知识库",foldersDesc:"指定共享文件夹即自动索引，按文件夹映射密级；Agent 按「目录 → 章节树 → 原文」渐进式取用。",addFolder:"添加文件夹",folderList:"已索引文件夹",path:"路径",docs:"文档",lastScan:"最近扫描",
@@ -1038,7 +1041,8 @@ const I18N = {
     name:"Name",models:"Models",maxLevel:"Max data level",trustType:"Trust type",health:"Health",addBtn:"Add",
     pricing:"Pricing",pricingL:"Pricing (JSON, USD per million tokens)",unpriced:"unpriced",
     manageKeys:"Manage channel keys",chVendor:"Vendor preset",dlpwordsTitle:"DLP word lists",dlpwordsDesc:"Banned and enterprise-sensitive words: changes take effect immediately without a restart; changes are audited (counts only, never the word itself).",dlpBanned:"Banned words",dlpBannedDesc:"A hit blocks the call.",dlpCustom:"Enterprise-sensitive words",dlpCustomDesc:"A hit treats the text as confidential: blocked for BYOA, redacted before the cloud for managed.",dlpAdd:"Add",dlpWordPh:"Enter a word…",dlpSrc_env:"env var",dlpSrc_template:"template",dlpSrc_manual:"manual",dlpHint:"Note: env vars remain the fresh-install defaults; once a list is edited here, this page is its source of truth across restarts. The MCP-side detector is built once at startup, so word changes reach MCP tools only after a restart.",addKey:"Add key",keyDisabled:"disabled",enable:"Enable",disable:"Disable",
-    keysHint:"A channel can hold several upstream keys; the gateway round-robins calls across them. A key the upstream rejects with 401 is auto-removed and alerted; admins can also disable, re-enable or delete keys here. Only the last 4 characters are ever shown.",
+    keysHint:"A channel can hold several upstream keys; the gateway round-robins calls across them. A key the upstream rejects with 401 is auto-removed and alerted; admins can also disable, re-enable or delete keys here. Only the last 4 characters are ever shown. A key can carry an expiry date: reminders fire once each at 30 / 7 / 1 days out and on expiry (console and alert channel). A reminder never disables the key — it keeps working until an admin rotates or extends it.",
+    keyExpiry:"Key expiry",keyNoExpiry:"No expiry",keyExpiringSoon:"Expiring soon",keyExpired:"Expired",keySetExpiry:"Set expiry",keyExpiryTitle:"Set key expiry date",keyExpiryBody:"Enter an expiry date (YYYY-MM-DD); leave blank to clear it. A new date restarts reminders from the 30-day level.",
     semReviewTitle:"Semantic review",semReviewDesc:"A second semantic layer above rule DLP: local sample matching catches jailbreak / inducement / disguise / split-exfiltration intent; an optional deep layer calls a self-hosted guard model (Qwen3Guard style). Top-secret content is never reviewed; review happens after desensitisation.",semReviewPolicy:"Review policy",semReviewEnabled:"Enable semantic review",semReviewThreshold:"Sample similarity threshold (0–1)",semReviewTimeout:"Deep review timeout (ms)",semReviewControversial:"Deep “Controversial” action",semReviewDeep:"Deep review (self-hosted guard model)",semReviewDeepChannel:"Deep review channel",semReviewDeepModel:"Guard model",semReviewSamples:"Risk sample library",semReviewCategory:"Category",semReviewSampleText:"Sample text",semReviewAction:"Action",semReviewHint:"Sample matching runs locally — no model call, nothing leaves the process; each decision (matched sample, similarity, source) is written to the audit log. Deep review follows the configured channel's tiered routing and never sees top-secret content; timeouts and deep failures fail closed for confidential and above, alert-and-allow below. Switching the layer off restores pre-F28 behaviour exactly.",injPolicy:"Injection protection policy",injEnabled:"Enable injection protection",injMode:"Action on match",injObserve:"Log only",injSemantic:"Enable semantic route",injSemanticThreshold:"Semantic similarity threshold (0–1)",injHint:"Messages are tagged by source (user input / tool result / model echo); non-user content is data, not instructions, by default. The rule layer catches instruction override, jailbreak, system-prompt theft, exfiltration, concealment and encoded instructions; each decision (source, rule, severity) is written to the audit log without request text. A high-severity match on confidential data and above blocks by default; log-only mode never blocks. The semantic route sample-matches non-user content the rules miss and reuses the semantic review deep endpoint when needed; after any hit on non-user content, the session may not call confidential-level tools for 30 minutes. Switching the layer off restores pre-F39 behaviour exactly.",
     autoRouteTitle:"Smart routing",autoRouteDesc:"When a client requests model=auto, the gateway routes by request complexity between a simple (cheap) and a complex (strong) model group; tiered constraints always win — complexity only optimises cost inside the compliant channel set.",autoRoutePolicy:"Routing policy",autoRouteEnabled:"Enable smart routing",autoRouteThreshold:"Sample similarity threshold (0–1)",autoRouteSimpleGroup:"Simple model group (cheap, comma-separated)",autoRouteComplexGroup:"Complex model group (strong, comma-separated)",autoRouteSamples:"Complexity sample library",autoRouteTier:"Tier",autoRouteSampleText:"Sample text",autoRouteHint:"Complexity is decided by sample matching first (length / rounds / tool-call rules decide when no sample matches); each group is tried in order and the first model with a compliant channel serves. When a tier has no compliant channel it falls back to the other tier; each decision (tier, source, confidence, fallback) is written to the audit log. When off, model=auto is unavailable.",
     foldersTitle:"Folder knowledge base",foldersDesc:"Register a shared folder and it is indexed automatically, at the folder's data level; agents drill down catalog → section tree → section text.",addFolder:"Add folder",folderList:"Indexed folders",path:"Path",docs:"Docs",lastScan:"Last scan",
@@ -2122,17 +2126,35 @@ async function loadChannels(){
         `<div style="white-space:nowrap"><span class="muted">${esc(k.masked||"")}</span> ${k.disabled?`<span class="pill bad">${T("keyDisabled")}</span>`:""}`+
         ` <button class="btn ghost small" onclick="keyToggle('${c.id}',${k.index},${k.disabled})">${k.disabled?T("enable"):T("disable")}</button>`+
         ` <button class="btn ghost small danger" onclick="keyDelete('${c.id}',${k.index})">✕</button></div>`).join("") || `<span class="muted">${esc(c.key_masked||"")}</span>`;
+      const expiryChip = k => {
+        if(!k.expires_at) return `<span class="muted">${T("keyNoExpiry")}</span>`;
+        const d = esc(String(k.expires_at).slice(0,10));
+        if(k.status==="expired") return `<span class="pill bad">${T("keyExpired")}</span> <span class="muted">${d}</span>`;
+        if(k.status==="soon") return `<span class="pill warn">${T("keyExpiringSoon")}</span> <span class="muted">${d}</span>`;
+        if(k.status==="urgent") return `<span class="pill bad">${T("keyExpiringSoon")}</span> <span class="muted">${d}</span>`;
+        return `<span class="muted">${d}</span>`;
+      };
+      const expiry = (c.keys||[]).map(k=>
+        `<div style="white-space:nowrap">${expiryChip(k)} <button class="btn ghost small" onclick="setKeyExpires('${c.id}',${k.index},'${(k.expires_at||"").slice(0,10)}')">${T("keySetExpiry")}</button></div>`).join("") || `<span class="muted">${T("keyNoExpiry")}</span>`;
       const pricing = c.pricing ? Object.entries(c.pricing).map(([m,p])=>`${esc(m)} ${fmtUSD(p.input_per_million)}/${fmtUSD(p.output_per_million)}`).join("<br>") : `<span class="muted">${T("unpriced")}</span>`;
-      return `<tr><td style="font-weight:600;color:var(--ink)">${esc(c.name)}</td><td>${esc((c.models||[]).join(", "))}</td><td style="white-space:nowrap">${pricing}</td><td>${pill(c.max_data_level)}</td><td>${pill(c.trust_type||"")}</td><td>${keys}</td><td>${c.health?`<span class="pill ${esc(c.health)}">${esc(c.health)}</span>`:""}${c.consecutive_failures?(" ("+c.consecutive_failures+")"):""}</td></tr>`;}).join("") || `<tr><td colspan="7" class="empty">${T("empty")}</td></tr>`;
+      return `<tr><td style="font-weight:600;color:var(--ink)">${esc(c.name)}</td><td>${esc((c.models||[]).join(", "))}</td><td style="white-space:nowrap">${pricing}</td><td>${pill(c.max_data_level)}</td><td>${pill(c.trust_type||"")}</td><td>${keys}</td><td>${expiry}</td><td>${c.health?`<span class="pill ${esc(c.health)}">${esc(c.health)}</span>`:""}${c.consecutive_failures?(" ("+c.consecutive_failures+")"):""}</td></tr>`;}).join("") || `<tr><td colspan="8" class="empty">${T("empty")}</td></tr>`;
     const sel = document.getElementById("keyCh"), cur = sel.value;
     sel.innerHTML = (d.channels||[]).map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join("");
     if(cur) sel.value = cur;
   }catch(e){ toast(errText(e), false); }
 }
 async function addKey(){
-  try{ await api("/api/channels/"+keyCh.value+"/keys",{method:"POST",body:JSON.stringify({api_key:keyNew.value})});
-    setMsg("keyMsg", T("saved")); keyNew.value=""; loadChannels();
+  try{ await api("/api/channels/"+keyCh.value+"/keys",{method:"POST",body:JSON.stringify({api_key:keyNew.value, expires_at:keyExpires.value?keyExpires.value+"T00:00:00Z":undefined})});
+    setMsg("keyMsg", T("saved")); keyNew.value=""; keyExpires.value=""; loadChannels();
   }catch(e){ setMsg("keyMsg", errText(e), false); }
+}
+async function setKeyExpires(id, idx, cur){
+  const v = await promptInput({title:T("keyExpiryTitle"), body:T("keyExpiryBody"), value:cur||"", placeholder:"YYYY-MM-DD",
+    validate:(s)=>{ s=s.trim(); if(!s) return null; if(!/^\d{4}-\d{2}-\d{2}$/.test(s)) return T("errExpireFormat"); const d=new Date(s+"T00:00:00Z"); if(isNaN(d.getTime())||d<=new Date()) return T("errExpireFuture"); return null; }});
+  if(v===null||v===undefined) return;
+  try{ await api(`/api/channels/${id}/keys/${idx}/expires`,{method:"POST",body:JSON.stringify({expires_at:v.trim()?v.trim()+"T00:00:00Z":null})});
+    toast(T("saved")); loadChannels();
+  }catch(e){ toast(errText(e), false); }
 }
 async function keyToggle(id, idx, disabled){
   try{ await api(`/api/channels/${id}/keys/${idx}/${disabled?"enable":"disable"}`,{method:"POST",body:"{}"});
@@ -2149,8 +2171,8 @@ async function addChannel(){
   if(!chName.value.trim() || !chUrl.value.trim()){ setMsg("chMsg", T("chNeedNameUrl"), false); return; }
   try{ const models = chModels.value.split(",").map(s=>s.trim()).filter(Boolean);
     let pricing; if(chPricing.value.trim()){ try{ pricing = JSON.parse(chPricing.value); }catch(e){ setMsg("chMsg", T("chBadPricing"), false); return; } }
-    await api("/api/channels",{method:"POST",body:JSON.stringify({name:chName.value.trim(),base_url:chUrl.value.trim(),api_key:chKey.value,models,pricing,max_data_level:chLevel.value,trust_type:chTrust.value})});
-    setMsg("chMsg", T("saved")); chName.value=""; chUrl.value=""; chKey.value=""; chModels.value=""; chPricing.value=""; loadChannels();
+    await api("/api/channels",{method:"POST",body:JSON.stringify({name:chName.value.trim(),base_url:chUrl.value.trim(),api_key:chKey.value,models,pricing,max_data_level:chLevel.value,trust_type:chTrust.value,key_expires_at:chKeyExpires.value?chKeyExpires.value+"T00:00:00Z":undefined})});
+    setMsg("chMsg", T("saved")); chName.value=""; chUrl.value=""; chKey.value=""; chModels.value=""; chPricing.value=""; chKeyExpires.value=""; loadChannels();
   }catch(e){ setMsg("chMsg", errText(e), false); }
 }
 

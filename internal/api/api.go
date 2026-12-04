@@ -23,6 +23,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/federation"
 	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/inject"
+	"github.com/myjnathan/agentgate/internal/keylife"
 	"github.com/myjnathan/agentgate/internal/oidc"
 	"github.com/myjnathan/agentgate/internal/orgsync"
 	"github.com/myjnathan/agentgate/internal/otel"
@@ -80,6 +81,10 @@ type API struct {
 	// cmd/agentgate; nil when the API runs without one (tests), in
 	// which case the queue endpoints answer 503.
 	confirms *toolrisk.Confirmations
+	// keylifeMu serialises expiry-reminder sweeps (backlog F44): the
+	// hourly ticker and the manual check endpoint must not overlap,
+	// or the same reminder level could be alerted twice.
+	keylifeMu sync.Mutex
 	// setupCodeHash is the SHA-256 hash of the one-time first-admin
 	// setup code (backlog F34); nil when no code is live. setupMu
 	// guards it and the failed-attempt counter.
@@ -139,6 +144,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/channels/{id}/keys/{index}", a.requirePerm(roles.Channels, a.deleteChannelKey))
 	mux.HandleFunc("POST /api/channels/{id}/keys/{index}/enable", a.requirePerm(roles.Channels, a.enableChannelKey))
 	mux.HandleFunc("POST /api/channels/{id}/keys/{index}/disable", a.requirePerm(roles.Channels, a.disableChannelKey))
+	mux.HandleFunc("POST /api/channels/{id}/keys/{index}/expires", a.requirePerm(roles.Channels, a.setChannelKeyExpires))
+	// F44: run the channel-key expiry reminder sweep on demand.
+	mux.HandleFunc("POST /api/keylife/check", a.requirePerm(roles.Channels, a.checkKeyLife))
 	mux.HandleFunc("GET /api/skills", a.requireSession(a.listSkills))
 	mux.HandleFunc("POST /api/skills", a.requireSession(a.createSkill))
 	mux.HandleFunc("POST /api/skills/{id}/review", a.requireAdmin(a.reviewSkill))
@@ -507,6 +515,12 @@ type channelKeyView struct {
 	Disabled       bool       `json:"disabled"`
 	DisabledReason string     `json:"disabled_reason,omitempty"`
 	DisabledAt     *time.Time `json:"disabled_at,omitempty"`
+	// F44: expiry metadata for the key asset view. ExpiresAt is nil
+	// when the key never expires; DaysLeft is omitted then too.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	CreatedAt *time.Time `json:"created_at,omitempty"`
+	DaysLeft  *int       `json:"days_left,omitempty"`
+	Status    string     `json:"status"` // keylife status: none|ok|soon|urgent|expired
 }
 
 type channelView struct {
@@ -527,12 +541,24 @@ type channelView struct {
 }
 
 func channelKeysView(ch *store.Channel) []channelKeyView {
+	now := time.Now()
 	out := make([]channelKeyView, 0, len(ch.Keys))
 	for i, k := range ch.Keys {
-		v := channelKeyView{Index: i, Masked: k.Masked, Disabled: k.Disabled, DisabledReason: k.DisabledReason}
+		v := channelKeyView{Index: i, Masked: k.Masked, Disabled: k.Disabled, DisabledReason: k.DisabledReason,
+			Status: string(keylife.StatusFor(k.ExpiresAt, now))}
 		if !k.DisabledAt.IsZero() {
 			t := k.DisabledAt
 			v.DisabledAt = &t
+		}
+		if k.ExpiresAt != nil {
+			t := *k.ExpiresAt
+			v.ExpiresAt = &t
+			d := keylife.DaysLeft(k.ExpiresAt, now)
+			v.DaysLeft = &d
+		}
+		if !k.CreatedAt.IsZero() {
+			t := k.CreatedAt
+			v.CreatedAt = &t
 		}
 		out = append(out, v)
 	}
@@ -566,6 +592,7 @@ func (a *API) createChannel(w http.ResponseWriter, r *http.Request, u *store.Use
 		BaseURL      string                      `json:"base_url"`
 		APIKey       string                      `json:"api_key"`
 		APIKeys      []string                    `json:"api_keys"`
+		KeyExpiresAt string                      `json:"key_expires_at"`
 		Models       []string                    `json:"models"`
 		Pricing      map[string]store.ModelPrice `json:"pricing"`
 		MaxDataLevel string                      `json:"max_data_level"`
@@ -635,6 +662,14 @@ func (a *API) createChannel(w http.ResponseWriter, r *http.Request, u *store.Use
 		}
 		seen[p] = true
 	}
+	// F44: an expiry date applies to every key created with the
+	// channel (a rotation set shares one expiry); it must be a
+	// future RFC3339 timestamp.
+	expiresAt, err := parseKeyExpiresAt(in.KeyExpiresAt, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	keys := make([]store.ChannelKey, 0, len(plains))
 	for _, p := range plains {
 		enc, err := a.box.Encrypt(p)
@@ -642,14 +677,19 @@ func (a *API) createChannel(w http.ResponseWriter, r *http.Request, u *store.Use
 			writeErr(w, http.StatusInternalServerError, "encrypt failed")
 			return
 		}
-		keys = append(keys, store.ChannelKey{Enc: enc, Masked: secretbox.Mask(p)})
+		keys = append(keys, store.ChannelKey{Enc: enc, Masked: secretbox.Mask(p),
+			ExpiresAt: expiresAt, CreatedAt: time.Now()})
 	}
 	ch := &store.Channel{ID: store.NewID("ch"), Name: in.Name, BaseURL: in.BaseURL,
 		Keys: keys, Models: in.Models, Pricing: in.Pricing, MaxDataLevel: lvl, TrustType: tt, Weight: 1}
 	a.st.WithLock(func(st *store.State) { st.Channels[ch.ID] = ch })
 	_ = a.st.Save()
+	detail := map[string]string{"channel": ch.Name, "max_data_level": lvl.String(), "trust_type": string(tt)}
+	if expiresAt != nil {
+		detail["key_expires_at"] = expiresAt.Format(time.RFC3339)
+	}
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, Kind: "admin", Action: "channel_created",
-		Detail: map[string]string{"channel": ch.Name, "max_data_level": lvl.String(), "trust_type": string(tt)}})
+		Detail: detail})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": ch.ID, "key_masked": ch.PrimaryMasked(), "key_count": len(keys)})
 }
 
@@ -671,10 +711,17 @@ func (a *API) channelKeyParams(r *http.Request) (*store.Channel, int, bool) {
 
 func (a *API) addChannelKey(w http.ResponseWriter, r *http.Request, u *store.User) {
 	var in struct {
-		APIKey string `json:"api_key"`
+		APIKey    string `json:"api_key"`
+		ExpiresAt string `json:"expires_at"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.APIKey == "" {
 		writeErr(w, http.StatusBadRequest, "api_key required")
+		return
+	}
+	// F44: an optional expiry date for the new key.
+	expiresAt, err := parseKeyExpiresAt(in.ExpiresAt, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var ch *store.Channel
@@ -703,12 +750,17 @@ func (a *API) addChannelKey(w http.ResponseWriter, r *http.Request, u *store.Use
 	idx := len(ch.Keys)
 	a.st.WithLock(func(st *store.State) {
 		if c, ok := st.Channels[ch.ID]; ok {
-			c.Keys = append(c.Keys, store.ChannelKey{Enc: enc, Masked: secretbox.Mask(in.APIKey)})
+			c.Keys = append(c.Keys, store.ChannelKey{Enc: enc, Masked: secretbox.Mask(in.APIKey),
+				ExpiresAt: expiresAt, CreatedAt: time.Now()})
 		}
 	})
 	_ = a.st.Save()
+	detail := map[string]string{"channel": ch.Name, "key_index": strconv.Itoa(idx), "key_masked": secretbox.Mask(in.APIKey)}
+	if expiresAt != nil {
+		detail["key_expires_at"] = expiresAt.Format(time.RFC3339)
+	}
 	a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, Kind: "admin", Action: "channel_key_added",
-		Detail: map[string]string{"channel": ch.Name, "key_index": strconv.Itoa(idx), "key_masked": secretbox.Mask(in.APIKey)}})
+		Detail: detail})
 	writeJSON(w, http.StatusCreated, map[string]any{"index": idx, "key_masked": secretbox.Mask(in.APIKey)})
 }
 
