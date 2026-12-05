@@ -1050,6 +1050,26 @@ func (s *Store) ConfigActionFor(userID, agentType string) string {
 	return action
 }
 
+// EgressActionFor returns the F45 slice 3 egress disposition
+// currently in force for the terminal of (userID, agentType) —
+// "" when the terminal has none (no record, or a clean latest
+// heartbeat). The same live-read contract as PluginActionFor /
+// ConfigActionFor: the gateway and MCP server call it on every
+// request, so the disposition bites (and lifts on remediation)
+// without waiting for the next login.
+func (s *Store) EgressActionFor(userID, agentType string) string {
+	var action string
+	s.Read(func(st *State) {
+		for _, t := range st.Terminals {
+			if t.UserID == userID && t.AgentType == agentType {
+				action = t.EgressAction
+				break
+			}
+		}
+	})
+	return action
+}
+
 // WithLock runs fn with exclusive access to the state.
 func (s *Store) WithLock(fn func(*State)) {
 	s.mu.Lock()

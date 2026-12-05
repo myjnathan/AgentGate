@@ -130,6 +130,31 @@ func TestValidatePolicyDuplicatesAndCap(t *testing.T) {
 	}
 }
 
+// TestActionOrDefault covers the F45 slice 3 disposition: empty
+// means downgrade (the F40 config_action default); each rung is a
+// valid policy value and anything else is rejected at the policy
+// gate, never stored.
+func TestActionOrDefault(t *testing.T) {
+	if got := egress.ActionOrDefault(egress.Policy{}); got != "downgrade" {
+		t.Errorf("empty action = %q, want downgrade", got)
+	}
+	for _, a := range []string{"observe", "warn", "downgrade", "block_sensitive"} {
+		p := egress.Policy{Enabled: true, Action: a}
+		if got := egress.ActionOrDefault(p); got != a {
+			t.Errorf("ActionOrDefault(%q) = %q", a, got)
+		}
+		if err := egress.ValidatePolicy(p); err != nil {
+			t.Errorf("ValidatePolicy(action %q) = %v, want nil", a, err)
+		}
+	}
+	if err := egress.ValidatePolicy(egress.Policy{Enabled: true, Action: "ban"}); err == nil {
+		t.Errorf("unknown action must be rejected")
+	}
+	if err := egress.ValidatePolicy(egress.Policy{Enabled: true, Action: "DOWNGRADE"}); err == nil {
+		t.Errorf("action values are lowercase-only")
+	}
+}
+
 func TestChannelHosts(t *testing.T) {
 	got := egress.ChannelHosts([]string{
 		"https://api.example.com/v1",

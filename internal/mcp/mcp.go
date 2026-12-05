@@ -215,9 +215,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// authorization — the copy leaves the stored token untouched,
 	// and every tier/level check below sees the effective tier.
 	// F40 slice 2: the same ladder for a config-baseline
+	// disposition. F45 slice 3: the same ladder for an egress
 	// disposition.
 	if pluginpol.DowngradesTier(s.st.PluginActionFor(user.ID, tok.AgentType)) ||
-		pluginpol.DowngradesTier(s.st.ConfigActionFor(user.ID, tok.AgentType)) {
+		pluginpol.DowngradesTier(s.st.ConfigActionFor(user.ID, tok.AgentType)) ||
+		pluginpol.DowngradesTier(s.st.EgressActionFor(user.ID, tok.AgentType)) {
 		cp := *tok
 		cp.Tier = store.TierBYOA
 		tok = &cp
@@ -370,9 +372,11 @@ func (s *Server) listTools(ctx context.Context, tok *store.APIToken, user *store
 	// F38 slice 2: a block_sensitive terminal loses the knowledge
 	// tools entirely, so they must not be advertised either (list
 	// and call agree, backlog F31). F40 slice 2: the same cut for
-	// a config-baseline block_sensitive disposition.
+	// a config-baseline block_sensitive disposition. F45 slice 3:
+	// the same cut for an egress block_sensitive disposition.
 	knowledgeCut := pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType)) ||
-		pluginpol.BlocksKnowledge(s.st.ConfigActionFor(user.ID, tok.AgentType))
+		pluginpol.BlocksKnowledge(s.st.ConfigActionFor(user.ID, tok.AgentType)) ||
+		pluginpol.BlocksKnowledge(s.st.EgressActionFor(user.ID, tok.AgentType))
 	for _, t := range tools {
 		if !s.builtinToolVisible(tok, t.Name) {
 			continue
@@ -836,13 +840,18 @@ func (s *Server) callTool(w http.ResponseWriter, r *http.Request, req rpcRequest
 	// already BYOA, so the tier rule above denies it.) F40 slice
 	// 2: the same cut for a config-baseline block_sensitive
 	// disposition, audited under its own reason code so the two
-	// cuts stay distinguishable.
+	// cuts stay distinguishable. F45 slice 3: the same cut for
+	// an egress block_sensitive disposition.
 	pluginCut := pluginpol.BlocksKnowledge(s.st.PluginActionFor(user.ID, tok.AgentType))
 	configCut := pluginpol.BlocksKnowledge(s.st.ConfigActionFor(user.ID, tok.AgentType))
-	if (pluginCut || configCut) && knowledgeTools[params.Name] {
+	egressCut := pluginpol.BlocksKnowledge(s.st.EgressActionFor(user.ID, tok.AgentType))
+	if (pluginCut || configCut || egressCut) && knowledgeTools[params.Name] {
 		reason := "plugin_block_sensitive"
 		if configCut && !pluginCut {
 			reason = "config_block_sensitive"
+		}
+		if egressCut && !pluginCut && !configCut {
+			reason = "egress_block_sensitive"
 		}
 		s.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
 			Kind: "violation", Action: "tool_call_denied", Decision: "block",

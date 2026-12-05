@@ -2416,10 +2416,58 @@ def main():
                    token=tok45)
     check("F45 clean connection summary clears egress drift",
           s == 200 and hb45d.get("drift_reasons") == [] and hb45d.get("egress_conn_drift") == [])
-    s, eg = call("/api/egress", {"entries": [], "enabled": True},
+    # F45 slice 3: drift disposition — an off-list endpoint takes
+    # the policy's action (default downgrade): the managed token's
+    # confidential calls are refused while public traffic flows;
+    # block_sensitive additionally cuts the knowledge tools; a
+    # clean heartbeat lifts the disposition without re-login.
+    s, eg = call("/api/egress", token=alogin["session"], method="GET")
+    check("F45 egress action defaults to downgrade",
+          s == 200 and eg.get("action") == "downgrade")
+    s, _ = call("/api/egress", {"action": "bogus"}, token=alogin["session"], method="PUT")
+    check("F45 egress bad action rejected", s == 400)
+    s, hb45e = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://rogue.example/v1"},
+                    "guard_applied": True, "os": "linux"}, token=tok45)
+    check("F45 drift takes the downgrade disposition",
+          s == 200 and hb45e.get("egress_action") == "downgrade")
+    s, chat = call("/v1/chat/completions",
+                   {"model": "mock-pro", "messages": [{"role": "user", "content": "XH-200 的进度如何"}]}, token=tok45)
+    check("F45 downgraded terminal confidential blocked",
+          s == 403 and chat.get("error", {}).get("code") == "data_level_forbidden")
+    s, chat = call("/v1/chat/completions",
+                   {"model": "mock-eco", "messages": [{"role": "user", "content": "帮我写请假条"}]}, token=tok45)
+    check("F45 downgraded terminal public still flows", s == 200 and "choices" in chat)
+    s, _ = call("/api/egress", {"action": "block_sensitive"}, token=alogin["session"], method="PUT")
+    s, hb45f = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://rogue.example/v1"},
+                    "guard_applied": True, "os": "linux"}, token=tok45)
+    check("F45 drift re-grades to block_sensitive",
+          s == 200 and hb45f.get("egress_action") == "block_sensitive")
+    req = urllib.request.Request(BASE + "/mcp", data=json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "kb_search", "arguments": {"query": "报销"}}}).encode())
+    req.add_header("Authorization", "Bearer " + tok45)
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req) as r:
+        mcp45 = json.loads(r.read())
+    check("F45 block_sensitive cuts kb_search",
+          mcp45.get("error", {}).get("code") == -32004)
+    s, hb45g = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://api.example.com/v1"},
+                    "guard_applied": True, "os": "linux"}, token=tok45)
+    check("F45 clean heartbeat clears egress action",
+          s == 200 and hb45g.get("egress_action", "") == "")
+    s, chat = call("/v1/chat/completions",
+                   {"model": "mock-pro", "messages": [{"role": "user", "content": "XH-200 的进度如何"}]}, token=tok45)
+    check("F45 remediated terminal confidential flows again", s == 200 and "choices" in chat)
+    s, eg = call("/api/egress", {"entries": [], "enabled": True, "action": "downgrade"},
                  token=alogin["session"], method="PUT")
     check("F45 egress policy reset to default",
-          s == 200 and eg.get("entries") == [] and eg.get("enabled") is True)
+          s == 200 and eg.get("entries") == [] and eg.get("enabled") is True and eg.get("action") == "downgrade")
     s, _ = call("/api/attestation/policies/codex", token=alogin["session"], method="DELETE")
     check("F45 codex attestation policy deleted", s == 200)
 

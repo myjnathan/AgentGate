@@ -1544,3 +1544,63 @@ func TestConfigBlockSensitiveKnowledgeCut(t *testing.T) {
 		t.Fatalf("remediated kb_search: %s, want confidential folder doc", text)
 	}
 }
+
+// TestEgressBlockSensitiveKnowledgeCut covers the F45 slice 3
+// ladder at the MCP server: an egress block_sensitive disposition
+// denies the knowledge tools at every data level (and hides them
+// from tools/list), downgrade only caps the data level, and
+// clearing the disposition restores full managed access. The
+// denial is audited under egress_block_sensitive, distinct from the
+// plugin and config cuts.
+func TestEgressBlockSensitiveKnowledgeCut(t *testing.T) {
+	e := setup(t)
+	// The managed token belongs to chenjing (workbuddy). Give her
+	// terminal an egress disposition, as a violating heartbeat would.
+	var chenjing *store.User
+	e.st.Read(func(s *store.State) {
+		for _, u := range s.Users {
+			if u.Username == "chenjing" {
+				cp := *u
+				chenjing = &cp
+			}
+		}
+	})
+	setAction := func(action string) {
+		e.st.WithLock(func(s *store.State) {
+			s.Terminals["term_test"] = &terminal.Terminal{ID: "term_test", UserID: chenjing.ID,
+				Username: "chenjing", Department: chenjing.Department, AgentType: "workbuddy",
+				EgressAction: action, EgressDrift: "rogue.example"}
+		})
+	}
+	// Baseline: the managed token reads internal knowledge.
+	text := resultText(t, e.callTool(t, e.mgdTok, "kb_search", map[string]any{"query": "报销"}))
+	if !strings.Contains(text, "kb_reimburse") {
+		t.Fatalf("baseline kb_search: %s", text)
+	}
+	// block_sensitive: knowledge tools are denied at every level
+	// and hidden from tools/list.
+	setAction("block_sensitive")
+	r := e.callTool(t, e.mgdTok, "kb_search", map[string]any{"query": "报销"})
+	if r.Error == nil || r.Error.Code != -32004 {
+		t.Fatalf("block_sensitive kb_search: %+v, want -32004", r.Error)
+	}
+	names := e.listToolNames(t, e.mgdTok)
+	for _, n := range names {
+		if n == "kb_search" || n == "kb_catalog" || n == "kb_get" {
+			t.Fatalf("block_sensitive tools/list must hide knowledge tools: %v", names)
+		}
+	}
+	// downgrade: internal knowledge still readable (effective BYOA
+	// caps the level, it does not cut knowledge).
+	setAction("downgrade")
+	text = resultText(t, e.callTool(t, e.mgdTok, "kb_search", map[string]any{"query": "报销"}))
+	if !strings.Contains(text, "kb_reimburse") {
+		t.Fatalf("downgrade kb_search internal: %s", text)
+	}
+	// Remediation restores full managed access.
+	setAction("")
+	text = resultText(t, e.callTool(t, e.mgdTok, "kb_search", map[string]any{"query": "机密资料"}))
+	if !strings.Contains(text, "机密资料") {
+		t.Fatalf("remediated kb_search: %s, want confidential folder doc", text)
+	}
+}
