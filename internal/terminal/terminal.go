@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/myjnathan/agentgate/internal/attest"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/shadow"
 )
 
@@ -98,6 +99,19 @@ type PolicySnapshot struct {
 	DryRun          bool         `json:"dry_run"`
 	OfflineMaxLevel string       `json:"offline_max_level"`
 	Directories     []DirMapping `json:"directories,omitempty"`
+	// Egress is the effective terminal egress allowlist (backlog
+	// F45 slice 1): manual entries plus channel-derived hosts.
+	// The sidecar self-checks its configured gateway URL against
+	// it and refuses to forward when off-list; the server judges
+	// heartbeats against its own copy. EgressEnabled tells the
+	// sidecar whether the feature is on at all: a snapshot from a
+	// server that predates F45 (or a disabled policy) has it false
+	// and the sidecar then enforces nothing and reports nothing
+	// (old-server compatibility, the F40 unverified rule). An
+	// enabled policy with an empty list still denies everything
+	// except loopback — the empty list is real, not absent.
+	Egress        []egress.Entry `json:"egress,omitempty"`
+	EgressEnabled bool           `json:"egress_enabled"`
 }
 
 // NewPolicySnapshot builds a snapshot and computes its version. Word
@@ -124,13 +138,19 @@ func snapshotVersion(s PolicySnapshot) string {
 	if dirs == nil {
 		dirs = []DirMapping{}
 	}
+	eg := s.Egress
+	if eg == nil {
+		eg = []egress.Entry{}
+	}
 	canonical, _ := json.Marshal(struct {
-		BannedWords     []string     `json:"banned_words"`
-		CustomWords     []string     `json:"custom_words"`
-		DryRun          bool         `json:"dry_run"`
-		OfflineMaxLevel string       `json:"offline_max_level"`
-		Directories     []DirMapping `json:"directories"`
-	}{s.BannedWords, s.CustomWords, s.DryRun, s.OfflineMaxLevel, dirs})
+		BannedWords     []string       `json:"banned_words"`
+		CustomWords     []string       `json:"custom_words"`
+		DryRun          bool           `json:"dry_run"`
+		OfflineMaxLevel string         `json:"offline_max_level"`
+		Directories     []DirMapping   `json:"directories"`
+		Egress          []egress.Entry `json:"egress"`
+		EgressEnabled   bool           `json:"egress_enabled"`
+	}{s.BannedWords, s.CustomWords, s.DryRun, s.OfflineMaxLevel, dirs, eg, s.EgressEnabled})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
 }
@@ -166,6 +186,19 @@ func (s PolicySnapshot) WithDirectories(dirs []DirMapping) PolicySnapshot {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	s.Directories = out
+	s.Version = snapshotVersion(s)
+	return s
+}
+
+// WithEgress returns a copy of the snapshot carrying the effective
+// egress allowlist (backlog F45 slice 1) and whether the feature is
+// on. Entries are normalized (sorted + deduped) so the same policy
+// always hashes the same way. Adding the list changes the version,
+// so a cache written before F45 fails Verify and is refetched
+// instead of silently enforcing a stale allowlist.
+func (s PolicySnapshot) WithEgress(entries []egress.Entry, enabled bool) PolicySnapshot {
+	s.Egress = egress.NormalizeEntries(entries)
+	s.EgressEnabled = enabled
 	s.Version = snapshotVersion(s)
 	return s
 }
@@ -266,6 +299,24 @@ func (e DirReadEvent) Validate() error {
 	return nil
 }
 
+// EgressReport is the sidecar's self-check of its configured
+// gateway endpoint against the cached egress allowlist (backlog F45
+// slice 1). Host only — never credentials or a full URL. A nil
+// report means the sidecar predates F45 or its snapshot has no
+// egress list (old server): no judgment, never a failure.
+type EgressReport struct {
+	Allowed bool   `json:"allowed"`
+	Host    string `json:"host,omitempty"`
+}
+
+// Validate checks an egress report's shape.
+func (e EgressReport) Validate() error {
+	if len(e.Host) > 253 {
+		return fmt.Errorf("egress host too long")
+	}
+	return nil
+}
+
 // Heartbeat is one periodic report from an ag-guard sidecar. The
 // agent type and tier are NOT trusted from this body: the server
 // overwrites the agent type from the bearer token and takes the tier
@@ -304,6 +355,11 @@ type Heartbeat struct {
 	// entries; the server normalizes (dedupe + sort) before
 	// storing.
 	Shadow []shadow.DetectedAgent `json:"shadow_agents,omitempty"`
+	// Egress is the sidecar's self-check of its configured gateway
+	// endpoint against the cached egress allowlist (backlog F45
+	// slice 1). The server re-judges the reported model endpoint
+	// itself, so this is a second signal, not the verdict.
+	Egress *EgressReport `json:"egress,omitempty"`
 }
 
 // Validate checks a heartbeat's shape, reusing the attestation
@@ -338,6 +394,11 @@ func (h Heartbeat) Validate() error {
 	}
 	if err := shadow.ValidateList(h.Shadow); err != nil {
 		return err
+	}
+	if h.Egress != nil {
+		if err := h.Egress.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -525,6 +586,12 @@ type Terminal struct {
 	// on every heartbeat, so an uninstalled agent disappears and
 	// an enrolled agent stops counting as unmanaged.
 	ShadowAgents []shadow.DetectedAgent `json:"shadow_agents,omitempty"`
+	// EgressDrift is the off-list endpoint host the latest
+	// heartbeat reports for this terminal (backlog F45 slice 1):
+	// host only, never credentials. Empty when the endpoint is
+	// allowlisted or when the terminal reports no endpoint to
+	// judge (old sidecar — unverified, never failed).
+	EgressDrift string `json:"egress_drift,omitempty"`
 }
 
 // Status derives freshness from the last heartbeat's age.

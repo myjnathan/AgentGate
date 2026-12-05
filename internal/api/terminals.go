@@ -10,6 +10,7 @@ import (
 
 	"github.com/myjnathan/agentgate/internal/attest"
 	"github.com/myjnathan/agentgate/internal/audit"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/exception"
 	"github.com/myjnathan/agentgate/internal/pluginpol"
 	"github.com/myjnathan/agentgate/internal/shadow"
@@ -70,6 +71,7 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	var prevPluginUnknown []string
 	var prevConfigAction string
 	var prevConfigDrift []string
+	var prevEgressDrift string
 	var prevShadow []shadow.DetectedAgent
 	var newShadow []shadow.DetectedAgent
 	var pluginUnknown []string
@@ -90,6 +92,7 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 			isNew = true
 		}
 		prevDrift = append([]string(nil), rec.DriftReasons...)
+		prevEgressDrift = rec.EgressDrift
 		prevPluginAction = rec.PluginAction
 		prevPluginReasons = append([]string(nil), rec.PluginReasons...)
 		prevPluginUnknown = append([]string(nil), rec.PluginUnknown...)
@@ -174,6 +177,29 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		configDriftChanged = strings.Join(failedKeys, ",") != strings.Join(prevConfigDrift, ",")
 		if configActionChanged {
 			rec.ConfigAction = newConfigAction
+		}
+		// F45 slice 1: the terminal's configured model endpoint
+		// must be on the egress allowlist. The server re-judges
+		// the reported model_endpoint itself — that verdict is
+		// authoritative and covers old sidecars that do not
+		// self-report; the sidecar's own self-check is only used
+		// when no model endpoint is reported. No evidence at all
+		// (no endpoint, no self-report) means unverified, never
+		// failed — the F40 rule. A disabled policy means the
+		// feature is off and nothing drifts.
+		egressHost := ""
+		if egress.PolicyOrDefault(st.EgressPolicy).Enabled {
+			if ep, ok := hb.Config["model_endpoint"]; ok {
+				if h, allowed, judged := egress.EvaluateEndpoint(egressEffective(st), ep, tier); judged && !allowed {
+					egressHost = h
+				}
+			} else if hb.Egress != nil && !hb.Egress.Allowed {
+				egressHost = hb.Egress.Host
+			}
+		}
+		rec.EgressDrift = egressHost
+		if egressHost != "" && !containsString(rec.DriftReasons, egress.ReasonNotAllowlisted) {
+			rec.DriftReasons = append(rec.DriftReasons, egress.ReasonNotAllowlisted)
 		}
 		// F38 slice 3: the terminal owner's approved plugin
 		// exceptions are honoured here, so a waived plugin stops
@@ -271,11 +297,34 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		if len(rec.ConfigDrift) > 0 {
 			d["config_keys"] = strings.Join(rec.ConfigDrift, ",")
 		}
+		// F45 slice 1: the off-list endpoint host, so the drift
+		// alert names the endpoint instead of only the code.
+		if rec.EgressDrift != "" {
+			d["egress_endpoint"] = rec.EgressDrift
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_drift", Decision: "allow", Detail: d})
 	} else if !driftNow && driftWas {
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_drift_cleared", Decision: "allow", Detail: detail})
+	}
+	// F45 slice 1: egress drift transitions get their own
+	// alertable event when terminal_drift above did not already
+	// cover them — a terminal already drifted for other reasons
+	// would otherwise pick up an egress violation silently (the
+	// same gap the plugin-unknown event closes). Remediation is
+	// always recorded, so the fix stays visible while other drift
+	// remains.
+	if rec.EgressDrift != "" && prevEgressDrift == "" && !(driftNow && !driftWas) {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version,
+			"endpoint": rec.EgressDrift}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "terminal_egress_drift", Decision: "allow", Detail: d})
+	} else if rec.EgressDrift == "" && prevEgressDrift != "" {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version,
+			"previous_endpoint": prevEgressDrift}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "terminal_egress_remediated", Decision: "allow", Detail: d})
 	}
 	// F38 slice 2: plugin disposition transitions are audited on
 	// their own — drift alone does not say which rung of the ladder
@@ -378,7 +427,10 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		"plugin_unknown":   pluginUnknown, "plugin_action": rec.PluginAction,
 		"config_drift": configDrift, "config_unverified": configUnverified,
 		"config_action": rec.ConfigAction,
-		"last_seen":     rec.LastSeen,
+		// The off-list endpoint host (backlog F45 slice 1): the
+		// reason code alone does not say which host drifted.
+		"egress_drift": rec.EgressDrift,
+		"last_seen":    rec.LastSeen,
 		// The sidecar learns its server-authoritative tier here
 		// (backlog F42): a downgraded token tightens directory
 		// decisions on the endpoint without any config change.
@@ -488,6 +540,10 @@ func (a *API) getSidecarPolicy(w http.ResponseWriter, r *http.Request, u *store.
 	if dirs == nil {
 		dirs = []terminal.DirMapping{}
 	}
+	eg := snap.Egress
+	if eg == nil {
+		eg = []egress.Entry{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"source":            "gateway",
 		"version":           snap.Version,
@@ -499,5 +555,13 @@ func (a *API) getSidecarPolicy(w http.ResponseWriter, r *http.Request, u *store.
 		// registry F18 indexes, so directory access and the
 		// knowledge base can never disagree about a folder.
 		"directories": dirs,
+		// The effective egress allowlist (backlog F45 slice 1):
+		// manual entries plus channel-derived hosts, each
+		// labelled with its source. The enabled flag must travel
+		// with the list: without it the sidecar decodes false and
+		// the version hash no longer matches, so Verify fails and
+		// the refresh is silently dropped.
+		"egress":         eg,
+		"egress_enabled": snap.EgressEnabled,
 	})
 }

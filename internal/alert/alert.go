@@ -112,6 +112,12 @@ func FromEvent(ev audit.Event) (Alert, bool) {
 	case ev.Kind == "terminal" && ev.Action == "terminal_dir_read_denied":
 		a.Severity = "warning"
 		a.Title = "受管通道目录读取被拒（目录密级高于 Agent 等级）"
+	case ev.Kind == "terminal" && ev.Action == "terminal_egress_drift":
+		// F45 slice 1: a terminal's configured model endpoint is
+		// outside the egress allowlist — the agent stack may be
+		// bypassing the gateway.
+		a.Severity = "warning"
+		a.Title = "终端出口端点不在白名单（可能绕过网关直连模型）"
 	case ev.Kind == "terminal" && ev.Action == "shadow_agent_detected":
 		a.Severity = "warning"
 		a.Title = "发现未受管 Agent（影子 AI）"

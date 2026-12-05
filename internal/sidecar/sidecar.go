@@ -85,6 +85,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/myjnathan/agentgate/internal/dirpol"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/guard"
 	"github.com/myjnathan/agentgate/internal/shadow"
@@ -314,6 +315,10 @@ type Counters struct {
 	DirReads     int64 `json:"dir_reads"`
 	DirDenied    int64 `json:"dir_denied"`
 	DirSummaries int64 `json:"dir_summaries"`
+	// EgressBlocked counts chat completions refused locally because
+	// the configured gateway endpoint is outside the egress
+	// allowlist (backlog F45 slice 1).
+	EgressBlocked int64 `json:"egress_blocked"`
 }
 
 // Status is the GET /status response.
@@ -347,6 +352,14 @@ type Status struct {
 	// slice 2), from the most recent poll after a heartbeat tick.
 	// Zero before the first poll or when the gateway is silent.
 	PendingConfirmations int `json:"pending_confirmations"`
+	// EgressChecked / EgressOK / EgressHost are the local egress
+	// self-check (backlog F45 slice 1): whether the cached
+	// snapshot carries an allowlist, whether the configured
+	// gateway URL is on it, and the off-list host when it is not
+	// (host only, never credentials).
+	EgressChecked bool   `json:"egress_checked"`
+	EgressOK      bool   `json:"egress_ok"`
+	EgressHost    string `json:"egress_host,omitempty"`
 }
 
 const maxRecentDecisions = 50
@@ -401,6 +414,14 @@ type Server struct {
 	// is logged exactly once.
 	confirmSeen    map[string]struct{}
 	confirmPending int
+	// egressChecked / egressOK / egressHost are the local egress
+	// self-check (backlog F45 slice 1), computed from the cached
+	// policy snapshot whenever it is (re)loaded: whether the
+	// snapshot carries an allowlist, whether the configured
+	// gateway URL is on it, and the off-list host when not.
+	egressChecked  bool
+	egressOK       bool
+	egressHost     string
 	binaryHash     string
 	heartbeatEvery time.Duration // <=0 disables heartbeats
 	done           chan struct{}
@@ -524,7 +545,8 @@ func (s *Server) ConfigHash() string {
 		Plugins     []string         `json:"plugins"`
 		AgentTier   string           `json:"agent_tier"`
 		Directories []dirpol.Binding `json:"directories"`
-	}{s.cfg.GatewayURL, snap.BannedWords, snap.CustomWords, s.cfg.DryRun, s.cfg.AgentType, s.cfg.Plugins, s.cfg.AgentTier, s.cfg.Directories})
+		Egress      []egress.Entry   `json:"egress"`
+	}{s.cfg.GatewayURL, snap.BannedWords, snap.CustomWords, s.cfg.DryRun, s.cfg.AgentType, s.cfg.Plugins, s.cfg.AgentTier, s.cfg.Directories, snap.Egress})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
 }
@@ -554,7 +576,57 @@ func (s *Server) loadPolicyCache() {
 	if fi, err := os.Stat(s.cfg.PolicyCachePath); err == nil {
 		s.policyRefreshed = fi.ModTime()
 	}
+	s.evaluateEgressLocked()
 	s.policyMu.Unlock()
+}
+
+// evaluateEgressLocked recomputes the local egress self-check from
+// the cached snapshot (backlog F45 slice 1). Call with policyMu
+// held. A snapshot from a server that predates F45 — or a disabled
+// policy — leaves the check off (not failed): the sidecar enforces
+// nothing and reports nothing, and the server still judges the
+// heartbeat's model endpoint. The tier is the server-authoritative
+// one when known, else the local config, else byoa (fail-closed,
+// same ladder as effectiveTier).
+func (s *Server) evaluateEgressLocked() {
+	if !s.policy.EgressEnabled {
+		s.egressChecked = false
+		s.egressOK = false
+		s.egressHost = ""
+		return
+	}
+	tier := s.tier
+	if tier != "managed" && tier != "byoa" {
+		tier = s.cfg.AgentTier
+		if tier != "managed" && tier != "byoa" {
+			tier = "byoa"
+		}
+	}
+	host, allowed, judged := egress.EvaluateEndpoint(s.policy.Egress, s.cfg.GatewayURL, tier)
+	s.egressChecked = judged
+	s.egressOK = allowed
+	s.egressHost = host
+}
+
+// egressBlocked reports whether the local egress self-check is
+// currently refusing forwards (backlog F45 slice 1), with the
+// off-list host when it is.
+func (s *Server) egressBlocked() (bool, string) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	return s.egressChecked && !s.egressOK, s.egressHost
+}
+
+// egressReport is the heartbeat's egress self-check: nil when the
+// check is off (old server or disabled policy), so the server
+// judges from the model endpoint alone.
+func (s *Server) egressReport() *terminal.EgressReport {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if !s.egressChecked {
+		return nil
+	}
+	return &terminal.EgressReport{Allowed: s.egressOK, Host: s.egressHost}
 }
 
 // savePolicyCache persists the current snapshot atomically (0600).
@@ -613,6 +685,7 @@ func (s *Server) refreshPolicy(token string) {
 	s.policyMu.Lock()
 	s.policy = snap
 	s.dirs = append([]terminal.DirMapping(nil), snap.Directories...)
+	s.evaluateEgressLocked()
 	s.policyMu.Unlock()
 	// The cache is persisted BEFORE the source flips to "gateway":
 	// a reader that sees "gateway" must be able to rely on the
@@ -708,6 +781,7 @@ func (s *Server) sendHeartbeat() error {
 		Offline:      s.offlineSummary(),
 		DirReads:     s.dirReadsSnapshot(),
 		Shadow:       shadow.Scan(shadow.OSFilesystem(), home, runtime.GOOS, procs, shadow.DefaultSignatures()),
+		Egress:       s.egressReport(),
 	}
 	body, err := json.Marshal(hb)
 	if err != nil {
@@ -1023,6 +1097,9 @@ func (s *Server) Status() Status {
 	}
 	dirBindings := len(s.cfg.Directories)
 	confirmPending := s.confirmPending
+	egressChecked := s.egressChecked
+	egressOK := s.egressOK
+	egressHost := s.egressHost
 	s.policyMu.Unlock()
 
 	s.mu.Lock()
@@ -1051,6 +1128,7 @@ func (s *Server) Status() Status {
 			DirReads:           s.counters.DirReads,
 			DirDenied:          s.counters.DirDenied,
 			DirSummaries:       s.counters.DirSummaries,
+			EgressBlocked:      s.counters.EgressBlocked,
 		},
 		Recent:               recent,
 		PolicyVersion:        policyVersion,
@@ -1060,6 +1138,9 @@ func (s *Server) Status() Status {
 		Tier:                 tier,
 		DirBindings:          dirBindings,
 		PendingConfirmations: confirmPending,
+		EgressChecked:        egressChecked,
+		EgressOK:             egressOK,
+		EgressHost:           egressHost,
 	}
 	if !policyRefreshed.IsZero() {
 		t := policyRefreshed
@@ -1367,6 +1448,20 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 // scan -> local block on banned words -> redact -> forward to the
 // gateway -> restore placeholders in the response.
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	// F45 slice 1: the configured gateway endpoint must be on the
+	// egress allowlist. When it is not, nothing is forwarded — the
+	// request never leaves the machine — and the refusal is counted
+	// on /status and reported through the next heartbeat. Dry-run
+	// does not exempt it: dry-run is about content enforcement,
+	// not about where traffic goes.
+	if blocked, host := s.egressBlocked(); blocked {
+		s.mu.Lock()
+		s.counters.EgressBlocked++
+		s.mu.Unlock()
+		writeErr(w, http.StatusForbidden, "egress_not_allowlisted",
+			"model endpoint "+host+" is not on the egress allowlist")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "cannot read body")

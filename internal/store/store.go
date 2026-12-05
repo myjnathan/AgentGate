@@ -19,6 +19,7 @@ import (
 
 	"github.com/myjnathan/agentgate/internal/attest"
 	"github.com/myjnathan/agentgate/internal/distrib"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/pluginpol"
 	"github.com/myjnathan/agentgate/internal/report"
 	"github.com/myjnathan/agentgate/internal/terminal"
@@ -557,6 +558,12 @@ type State struct {
 	// plugin appraisal: login and heartbeat evaluate only the F14
 	// name lists.
 	PluginPolicies map[string]*pluginpol.PluginPolicy `json:"plugin_policies"`
+	// EgressPolicy is the terminal egress allowlist (backlog F45):
+	// the manual entries of the policy; channel-derived entries
+	// are computed at read time, never stored. Nil in snapshots
+	// written before F45 means the default policy (enabled, no
+	// manual entries).
+	EgressPolicy *egress.Policy `json:"egress_policy,omitempty"`
 	// Packages holds the hosted install packages (backlog F20),
 	// keyed by package ID; the files live under the distrib registry
 	// root (<data>/packages/<id>/<filename>).
@@ -791,6 +798,7 @@ func newState() *State {
 		KBFolderSources:     map[string]*KBFolderSource{},
 		AttestationPolicies: map[string]*attest.Policy{},
 		PluginPolicies:      map[string]*pluginpol.PluginPolicy{},
+		EgressPolicy:        &egress.Policy{Enabled: true},
 		Packages:            map[string]*distrib.Package{},
 		PackageUploads:      map[string]*distrib.Upload{},
 		OrgProviders:        map[string]*OrgProvider{},

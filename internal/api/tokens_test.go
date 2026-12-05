@@ -14,6 +14,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/audit"
 	"github.com/myjnathan/agentgate/internal/auth"
 	"github.com/myjnathan/agentgate/internal/distrib"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/federation"
 	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/restadapter"
@@ -56,14 +57,24 @@ func setupTokensAPI(t *testing.T) (*httptest.Server, *store.Store, string, strin
 		// F42: the directory table rides the same snapshot,
 		// mirroring cmd/agentgate's production closure.
 		var dirs []terminal.DirMapping
+		// F45 slice 1: the effective egress allowlist rides the
+		// same snapshot, mirroring production.
+		var baseURLs []string
+		pol := egress.DefaultPolicy()
 		st.Read(func(s *store.State) {
 			for _, src := range s.KBFolderSources {
 				if src.Enabled {
 					dirs = append(dirs, terminal.DirMapping{Name: src.Name, Level: src.Level.String()})
 				}
 			}
+			for _, ch := range s.Channels {
+				if !ch.Disabled {
+					baseURLs = append(baseURLs, ch.BaseURL)
+				}
+			}
+			pol = egress.PolicyOrDefault(s.EgressPolicy)
 		})
-		return snap.WithDirectories(dirs)
+		return snap.WithDirectories(dirs).WithEgress(egress.EffectiveEntries(pol, baseURLs), pol.Enabled)
 	})
 	mux := http.NewServeMux()
 	rest.Register(mux)

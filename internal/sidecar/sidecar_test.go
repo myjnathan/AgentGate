@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/sidecar"
 	"github.com/myjnathan/agentgate/internal/store"
 	"github.com/myjnathan/agentgate/internal/terminal"
@@ -24,17 +25,22 @@ import (
 // calls() still counts model calls only. Set failChat to make chat
 // requests fail at the transport level (gateway unreachable).
 type fakeGateway struct {
-	mu            sync.Mutex
-	bodies        []string
-	headers       []http.Header
-	modelsOK      bool
-	policyBanned  []string
-	policyCustom  []string
-	policyDirs    []terminal.DirMapping
-	policyHits    int
-	heartbeats    []string
-	heartbeatTier string
-	failChat      bool
+	mu           sync.Mutex
+	bodies       []string
+	headers      []http.Header
+	modelsOK     bool
+	policyBanned []string
+	policyCustom []string
+	policyDirs   []terminal.DirMapping
+	// Egress allowlist the fake policy snapshot carries (backlog
+	// F45 slice 1); policyEgressEnabled false means the snapshot
+	// predates F45 (no enforcement, no report).
+	policyEgress        []egress.Entry
+	policyEgressEnabled bool
+	policyHits          int
+	heartbeats          []string
+	heartbeatTier       string
+	failChat            bool
 	// Employee confirmation channel (backlog F41 slice 2): mine
 	// holds the pending records GET /api/tool-confirmations/mine
 	// returns; mineAuth records the Authorization header of every
@@ -58,14 +64,17 @@ func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		banned := append([]string(nil), f.policyBanned...)
 		custom := append([]string(nil), f.policyCustom...)
 		dirs := append([]terminal.DirMapping(nil), f.policyDirs...)
+		eg := append([]egress.Entry(nil), f.policyEgress...)
+		egEnabled := f.policyEgressEnabled
 		f.mu.Unlock()
-		snap := terminal.NewPolicySnapshot(banned, custom, false, "internal").WithDirectories(dirs)
+		snap := terminal.NewPolicySnapshot(banned, custom, false, "internal").WithDirectories(dirs).WithEgress(eg, egEnabled)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"source": "gateway", "version": snap.Version,
 			"banned_words": snap.BannedWords, "custom_words": snap.CustomWords,
 			"dry_run": snap.DryRun, "offline_max_level": snap.OfflineMaxLevel,
-			"directories": snap.Directories})
+			"directories": snap.Directories, "egress": snap.Egress,
+			"egress_enabled": snap.EgressEnabled})
 		return
 	}
 	if r.URL.Path == "/api/terminals/heartbeat" {

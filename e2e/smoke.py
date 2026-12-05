@@ -1538,6 +1538,13 @@ def main():
                   "config_action": "downgrade", "require_report": True}, token=admin_tok)
     check("F40 config baseline policy created",
           s == 200 and len(bp.get("policy", {}).get("config_assertions", [])) == 3)
+    # The heartbeat reports model_endpoint https://gw.example/v1,
+    # which the egress allowlist would otherwise flag as off-list:
+    # the test gateway host belongs on the list while F40 runs.
+    s, _ = call("/api/egress",
+                {"entries": [{"kind": "domain", "value": "gw.example"}]},
+                token=admin_tok, method="PUT")
+    check("F40 egress allows the test gateway host", s == 200)
     s, start40f = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
     s, att40f = call("/api/setup/device/attest",
                      {"code": start40f["code"], "secret": start40f["secret"],
@@ -1590,6 +1597,8 @@ def main():
           and len(hb40d.get("config_unverified", [])) == 3)
     s, _ = call("/api/attestation/policies/codex", token=admin_tok, method="DELETE")
     check("F40 config baseline policy deleted", s == 200)
+    s, _ = call("/api/egress", {"entries": []}, token=admin_tok, method="PUT")
+    check("F40 egress entries reset", s == 200)
 
     # F38: plugin policies. CRUD + validation, then the login
     # appraisal: an unlisted plugin downgrades a managed dsh login.
@@ -2320,6 +2329,77 @@ def main():
     res = mcp_rpc(tok39, "tools/call", {"name": "rest.leave_balance", "arguments": {"employee_id": "lixiaofeng"}})
     check("F39 suspect session can still call internal tool",
           "error" not in res and "result" in res)
+
+    # F45 slice 1: network egress allowlist — policy CRUD, channel
+    # derivation, and heartbeat drift. The allowlist is on by
+    # default with no manual entries; channel hosts join the
+    # effective list automatically.
+    s, eg = call("/api/egress", token=alogin["session"], method="GET")
+    check("F45 egress policy defaults",
+          s == 200 and eg.get("enabled") is True and eg.get("entries") == [])
+    s, _ = call("/api/egress", token=sess, method="GET")
+    check("F45 egress policy forbidden for employee", s == 403)
+    s, egch = call("/api/channels",
+                   {"name": "egress (smoke)", "base_url": "https://api.example.com/v1",
+                    "api_key": "smoke-key", "models": ["mock-egress-only"],
+                    "max_data_level": "internal"}, token=alogin["session"])
+    check("F45 egress channel created", s == 201 and egch.get("id", "").startswith("ch_"))
+    s, eg = call("/api/egress", token=alogin["session"], method="GET")
+    eff = eg.get("effective", [])
+    check("F45 channel host joins effective list",
+          s == 200 and any(e.get("value") == "api.example.com" and e.get("source") == "channel" for e in eff))
+    s, eg = call("/api/egress",
+                 {"entries": [{"kind": "domain", "value": "api.example.com"},
+                              {"kind": "cidr", "value": "10.20.0.0/16", "tier": "managed", "note": "smoke"}]},
+                 token=alogin["session"], method="PUT")
+    check("F45 egress entries added",
+          s == 200 and len(eg.get("entries", [])) == 2
+          and any(e.get("value") == "10.20.0.0/16" and e.get("tier") == "managed" for e in eg.get("entries", [])))
+    s, _ = call("/api/egress", {"entries": [{"kind": "cidr", "value": "10.0.0.0/33"}]},
+                token=alogin["session"], method="PUT")
+    check("F45 bad CIDR rejected", s == 400)
+    s, _ = call("/api/egress", {"entries": [{"kind": "domain", "value": "x.example", "source": "channel"}]},
+                token=alogin["session"], method="PUT")
+    check("F45 channel-source entry rejected", s == 400)
+    s, eg = call("/api/egress", token=alogin["session"], method="GET")
+    check("F45 rejected PUT leaves policy untouched",
+          s == 200 and len(eg.get("entries", [])) == 2)
+    # Heartbeat drift: mint a managed token, then an off-list model
+    # endpoint drifts in one heartbeat and a listed one clears it.
+    # A codex attestation policy is needed first: with no policy
+    # the verdict is "unverified" and the token comes back BYOA.
+    s, _ = call("/api/attestation/policies",
+                {"agent_type": "codex", "min_version": "1.0.0", "require_report": True}, token=alogin["session"])
+    check("F45 codex attestation policy created", s == 200)
+    s, start45 = call("/api/setup/device/start", {"agent_type": "codex", "tier": "managed"})
+    s, att45 = call("/api/setup/device/attest",
+                    {"code": start45["code"], "secret": start45["secret"],
+                     "report": {"version": "1.0.0"}})
+    check("F45 egress token attestation passes",
+          s == 200 and att45.get("verdict", {}).get("status") == "pass")
+    s, _ = call("/api/device/approve", {"code": start45["code"], "device_name": "ci-smoke-f45"}, token=alogin["session"])
+    s, poll45 = call("/api/setup/device/poll", {"code": start45["code"], "secret": start45["secret"]})
+    tok45 = poll45.get("token", "")
+    check("F45 egress token issued", tok45.startswith("ag_at_"))
+    s, hb45 = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://rogue.example/v1"},
+                    "guard_applied": True, "os": "linux"}, token=tok45)
+    check("F45 off-list endpoint drifts in one heartbeat",
+          s == 200 and "egress_endpoint_not_allowlisted" in hb45.get("drift_reasons", [])
+          and hb45.get("egress_drift") == "rogue.example")
+    s, hb45b = call("/api/terminals/heartbeat",
+                    {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                     "config": {"model_endpoint": "https://api.example.com/v1"},
+                     "guard_applied": True, "os": "linux"}, token=tok45)
+    check("F45 listed endpoint clears egress drift",
+          s == 200 and hb45b.get("drift_reasons") == [] and hb45b.get("egress_drift", "") == "")
+    s, eg = call("/api/egress", {"entries": [], "enabled": True},
+                 token=alogin["session"], method="PUT")
+    check("F45 egress policy reset to default",
+          s == 200 and eg.get("entries") == [] and eg.get("enabled") is True)
+    s, _ = call("/api/attestation/policies/codex", token=alogin["session"], method="DELETE")
+    check("F45 codex attestation policy deleted", s == 200)
 
     httpd.shutdown()
     print(f"\n{len(failures)} failure(s)")
