@@ -190,3 +190,49 @@ func TestEgressDisabledPolicyMeansNoEnforcement(t *testing.T) {
 		t.Fatalf("egress_blocked = %d, want 0", got)
 	}
 }
+
+// F45 slice 2: the heartbeat carries the connection summary —
+// the hosts this sidecar dialled (source "guard", exact
+// hostnames) plus any OS-observed agent connections. The seed
+// chat dials the fake gateway on loopback, so the summary must
+// name 127.0.0.1 as a guard dial; the summary carries hosts and
+// process names only, never content.
+func TestHeartbeatCarriesConnectionSummary(t *testing.T) {
+	gw := &fakeGateway{}
+	srv, s := startSidecarServer(t, gw, sidecar.Config{HeartbeatIntervalSecs: 1})
+	srv.StartBackground()
+	if code, _ := postChat(t, s.URL, "tok", "mock-eco", "hello"); code != 200 {
+		t.Fatalf("seed chat: got %d", code)
+	}
+	waitFor(t, "connection summary heartbeat", func() bool {
+		if gw.heartbeatCount() == 0 {
+			return false
+		}
+		var body struct {
+			Conns []egress.ConnectionSummary `json:"egress_connections"`
+		}
+		if json.Unmarshal([]byte(gw.lastHeartbeat()), &body) != nil {
+			return false
+		}
+		for _, c := range body.Conns {
+			if c.Endpoint == "127.0.0.1" && c.Source == "guard" && c.Hits >= 1 {
+				return true
+			}
+		}
+		return false
+	})
+	var body struct {
+		Conns []egress.ConnectionSummary `json:"egress_connections"`
+	}
+	if err := json.Unmarshal([]byte(gw.lastHeartbeat()), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range body.Conns {
+		if err := c.Validate(); err != nil {
+			t.Fatalf("heartbeat carries an invalid summary %+v: %v", c, err)
+		}
+		if c.Source != egress.SourceGuard && c.Source != egress.SourceOS {
+			t.Fatalf("unknown connection source %q", c.Source)
+		}
+	}
+}

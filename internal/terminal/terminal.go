@@ -360,6 +360,15 @@ type Heartbeat struct {
 	// slice 1). The server re-judges the reported model endpoint
 	// itself, so this is a second signal, not the verdict.
 	Egress *EgressReport `json:"egress,omitempty"`
+	// EgressConnections is the sidecar's connection summary since
+	// the last heartbeat (backlog F45 slice 2): endpoints this
+	// machine actually dialled, guard-dialled hosts plus
+	// OS-observed agent connections. Host/IP and owning process
+	// only — never paths, query strings or content. The server
+	// re-judges every entry against its own effective list; a
+	// nil list means the sidecar predates slice 2 and never
+	// drifts on this signal.
+	EgressConnections []egress.ConnectionSummary `json:"egress_connections,omitempty"`
 }
 
 // Validate checks a heartbeat's shape, reusing the attestation
@@ -399,6 +408,9 @@ func (h Heartbeat) Validate() error {
 		if err := h.Egress.Validate(); err != nil {
 			return err
 		}
+	}
+	if err := egress.ValidateConnections(h.EgressConnections); err != nil {
+		return err
 	}
 	return nil
 }
@@ -592,6 +604,17 @@ type Terminal struct {
 	// allowlisted or when the terminal reports no endpoint to
 	// judge (old sidecar — unverified, never failed).
 	EgressDrift string `json:"egress_drift,omitempty"`
+	// EgressConnections is the latest heartbeat's judged
+	// connection summary (backlog F45 slice 2): each entry
+	// carries the server's verdict (Allowed), so the admin
+	// list can show which endpoints were seen and which were
+	// off-list. Empty when the sidecar reports no connections.
+	EgressConnections []egress.ConnectionSummary `json:"egress_connections,omitempty"`
+	// EgressConnDrift is the sorted off-list hosts from the
+	// latest connection summary (backlog F45 slice 2): host/IP
+	// only, never content. Empty when every reported
+	// connection is allowlisted or none was reported.
+	EgressConnDrift []string `json:"egress_conn_drift,omitempty"`
 }
 
 // Status derives freshness from the last heartbeat's age.
