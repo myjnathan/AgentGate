@@ -1199,3 +1199,197 @@ func TestTerminalHeartbeatEgressConnections(t *testing.T) {
 		t.Fatalf("bad connection source: want 400, got %d", code)
 	}
 }
+
+// TestTerminalHeartbeatEgressAction covers the F45 slice 3 ladder:
+// either egress signal drifting takes the policy's disposition
+// (default downgrade), an admin changing the policy re-grades a
+// still-drifting terminal on its next heartbeat, and a clean
+// heartbeat clears the disposition with the remediation event
+// naming the previous action. A disabled policy clears it too.
+func TestTerminalHeartbeatEgressAction(t *testing.T) {
+	srv, _, adminSess, empSess := setupTokensAPI(t)
+
+	call := func(method, path, auth string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	mintToken := func(agent, tier string) string {
+		t.Helper()
+		_, start := call("POST", "/api/setup/device/start", "", map[string]any{"agent_type": agent, "tier": tier})
+		code, _ := start["code"].(string)
+		secret, _ := start["secret"].(string)
+		if code == "" || secret == "" {
+			t.Fatalf("device start failed: %v", start)
+		}
+		if s, _ := call("POST", "/api/device/approve", empSess, map[string]any{"code": code, "device_name": "test"}); s != 200 {
+			t.Fatalf("device approve: got %d", s)
+		}
+		_, poll := call("POST", "/api/setup/device/poll", "", map[string]any{"code": code, "secret": secret})
+		tok, _ := poll["token"].(string)
+		if tok == "" {
+			t.Fatalf("device poll returned no token: %v", poll)
+		}
+		return tok
+	}
+	hb := func(tok string, extra map[string]any) (int, map[string]any) {
+		body := map[string]any{"version": "1.0.0", "config_hash": "abababababababababababababababababababababababababababababababab",
+			"plugins": []string{}, "guard_applied": true, "os": "linux"}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return call("POST", "/api/terminals/heartbeat", tok, body)
+	}
+	terminalEvents := func(action string) []map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest("GET", srv.URL+"/api/audit/export?kind=terminal", nil)
+		req.Header.Set("Authorization", "Bearer "+adminSess)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("export line is not JSON: %q", line)
+			}
+			if ev["action"] == action {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	actionOf := func(out map[string]any) string {
+		s, _ := out["egress_action"].(string)
+		return s
+	}
+
+	// Allowlist: one domain. The default disposition is
+	// downgrade (the F40 config_action default).
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"entries": []any{
+		map[string]any{"kind": "domain", "value": "api.example.com"},
+	}}); code != 200 {
+		t.Fatalf("PUT /api/egress: got %d", code)
+	}
+	tok := mintToken("codex", "managed")
+	offList := map[string]any{
+		"config": map[string]any{"model_endpoint": "https://rogue.example/v1"}}
+	listed := map[string]any{
+		"config": map[string]any{"model_endpoint": "https://api.example.com/v1"}}
+
+	// Off-list endpoint drifts and takes the default downgrade.
+	code, out := hb(tok, offList)
+	if code != 200 {
+		t.Fatalf("heartbeat: got %d %v", code, out)
+	}
+	if got := actionOf(out); got != "downgrade" {
+		t.Fatalf("egress_action = %q, want downgrade", got)
+	}
+	if evs := terminalEvents("terminal_egress_action"); len(evs) != 1 {
+		t.Fatalf("terminal_egress_action events = %d, want 1", len(evs))
+	} else if det, _ := evs[0]["detail"].(map[string]any); det["action"] != "downgrade" || det["endpoint"] != "rogue.example" {
+		t.Fatalf("action event detail = %v, want downgrade + rogue.example", det)
+	}
+
+	// Re-grading: the admin switches the policy to observe and
+	// the still-drifting terminal follows on its next heartbeat.
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"action": "observe"}); code != 200 {
+		t.Fatalf("PUT action observe: got %d", code)
+	}
+	if code, out := hb(tok, offList); code != 200 {
+		t.Fatalf("heartbeat: got %d %v", code, out)
+	} else if got := actionOf(out); got != "observe" {
+		t.Fatalf("egress_action = %q, want observe", got)
+	}
+	if evs := terminalEvents("terminal_egress_action"); len(evs) != 2 {
+		t.Fatalf("terminal_egress_action events = %d, want 2", len(evs))
+	} else if det, _ := evs[1]["detail"].(map[string]any); det["action"] != "observe" {
+		t.Fatalf("second action event detail = %v, want observe", det)
+	}
+
+	// block_sensitive takes over the same way.
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"action": "block_sensitive"}); code != 200 {
+		t.Fatalf("PUT action block_sensitive: got %d", code)
+	}
+	if code, out := hb(tok, offList); code != 200 {
+		t.Fatalf("heartbeat: got %d %v", code, out)
+	} else if got := actionOf(out); got != "block_sensitive" {
+		t.Fatalf("egress_action = %q, want block_sensitive", got)
+	}
+
+	// A connection-summary drift holds the same disposition even
+	// once the model endpoint is back on the list.
+	code, out = hb(tok, map[string]any{
+		"config": map[string]any{"model_endpoint": "https://api.example.com/v1"},
+		"egress_connections": []any{
+			map[string]any{"endpoint": "rogue-conn.example", "process": "codex", "hits": 1, "source": "guard"},
+		}})
+	if code != 200 {
+		t.Fatalf("heartbeat: got %d %v", code, out)
+	}
+	if got := actionOf(out); got != "block_sensitive" {
+		t.Fatalf("connection drift egress_action = %q, want block_sensitive", got)
+	}
+
+	// A clean heartbeat clears the disposition; the remediation
+	// event names the previous action.
+	code, out = hb(tok, listed)
+	if code != 200 {
+		t.Fatalf("clean heartbeat: got %d %v", code, out)
+	}
+	if got := actionOf(out); got != "" {
+		t.Fatalf("clean heartbeat egress_action = %q, want empty", got)
+	}
+	if evs := terminalEvents("terminal_egress_remediated"); len(evs) != 1 {
+		t.Fatalf("terminal_egress_remediated events = %d, want 1", len(evs))
+	} else if det, _ := evs[0]["detail"].(map[string]any); det["previous_action"] != "block_sensitive" {
+		t.Fatalf("remediation detail = %v, want previous_action block_sensitive", det)
+	}
+	if evs := terminalEvents("terminal_egress_action"); len(evs) != 4 {
+		t.Fatalf("terminal_egress_action events = %d, want 4 (no repeat on clean)", len(evs))
+	}
+
+	// Disabled policy: the feature is off, nothing drifts and no
+	// disposition is set.
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"enabled": false}); code != 200 {
+		t.Fatalf("disable policy: got %d", code)
+	}
+	code, out = hb(tok, offList)
+	if code != 200 {
+		t.Fatalf("disabled heartbeat: got %d %v", code, out)
+	}
+	if reasons, _ := out["drift_reasons"].([]any); len(reasons) != 0 {
+		t.Fatalf("disabled policy must not drift, got %v", reasons)
+	}
+	if got := actionOf(out); got != "" {
+		t.Fatalf("disabled policy egress_action = %q, want empty", got)
+	}
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"enabled": true, "action": "downgrade"}); code != 200 {
+		t.Fatalf("re-enable policy: got %d", code)
+	}
+}

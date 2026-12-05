@@ -650,8 +650,14 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// under downgrade/block_sensitive is treated as BYOA live,
 	// and a clean heartbeat lifts the cut without re-login.
 	configAction := g.st.ConfigActionFor(user.ID, tok.AgentType)
+	// F45 slice 3: the same ladder for an egress disposition —
+	// a terminal dialing off-list endpoints under
+	// downgrade/block_sensitive is treated as BYOA live, and a
+	// clean heartbeat lifts the cut without re-login.
+	egressAction := g.st.EgressActionFor(user.ID, tok.AgentType)
 	effTier := tok.Tier
-	if pluginpol.DowngradesTier(pluginAction) || pluginpol.DowngradesTier(configAction) {
+	if pluginpol.DowngradesTier(pluginAction) || pluginpol.DowngradesTier(configAction) ||
+		pluginpol.DowngradesTier(egressAction) {
 		effTier = store.TierBYOA
 	}
 	// OpenTelemetry (F16): one server span per call, finished by a
@@ -827,6 +833,21 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 				Detail: d})
 			writeErr(w, http.StatusForbidden, "data_level_forbidden",
 				"this terminal is restricted by config baseline ("+configAction+"); fix the config and wait for the next heartbeat")
+			return
+		}
+		// F45 slice 3: the same cut for an egress disposition.
+		// The reason code differs (egress_policy) so operators
+		// can tell an egress cut from a plugin or config cut;
+		// like the other two, no exception grant waives it.
+		if pluginpol.DowngradesTier(egressAction) {
+			ts.decision, ts.level = "block", level.String()
+			d := mergeDetail(detail, "reason", "egress_policy")
+			d["egress_action"] = egressAction
+			g.audit.Append(audit.Event{Actor: user.Username, ActorID: user.ID, AgentType: tok.AgentType, Tier: string(tok.Tier),
+				Kind: "violation", Action: "model_call_blocked", Model: req.Model, DataLevel: level.String(), Decision: "block",
+				Detail: d})
+			writeErr(w, http.StatusForbidden, "data_level_forbidden",
+				"this terminal is restricted by egress policy ("+egressAction+"); fix the endpoint and wait for the next heartbeat")
 			return
 		}
 		if grant != nil {

@@ -36,10 +36,13 @@ func egressEffective(st *store.State) []egress.Entry {
 
 // egressView is the GET/PUT response shape: the stored manual
 // policy plus the effective list (manual + channel-derived).
+// Action is the effective disposition (the policy's action, or
+// the downgrade default when unset — slice 3).
 type egressView struct {
 	Enabled   bool           `json:"enabled"`
 	Entries   []egress.Entry `json:"entries"`
 	Effective []egress.Entry `json:"effective"`
+	Action    string         `json:"action"`
 	UpdatedAt *time.Time     `json:"updated_at,omitempty"`
 	UpdatedBy string         `json:"updated_by,omitempty"`
 }
@@ -54,7 +57,8 @@ func egressViewOf(st *store.State) egressView {
 	if eff == nil {
 		eff = []egress.Entry{}
 	}
-	v := egressView{Enabled: pol.Enabled, Entries: entries, Effective: eff, UpdatedBy: pol.UpdatedBy}
+	v := egressView{Enabled: pol.Enabled, Entries: entries, Effective: eff,
+		Action: egress.ActionOrDefault(pol), UpdatedBy: pol.UpdatedBy}
 	if !pol.UpdatedAt.IsZero() {
 		t := pol.UpdatedAt
 		v.UpdatedAt = &t
@@ -80,6 +84,7 @@ func (a *API) putEgress(w http.ResponseWriter, r *http.Request, u *store.User) {
 	var in struct {
 		Enabled *bool           `json:"enabled"`
 		Entries *[]egress.Entry `json:"entries"`
+		Action  *string         `json:"action"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad request")
@@ -92,6 +97,9 @@ func (a *API) putEgress(w http.ResponseWriter, r *http.Request, u *store.User) {
 			pol := egress.PolicyOrDefault(st.EgressPolicy)
 			if in.Enabled != nil {
 				pol.Enabled = *in.Enabled
+			}
+			if in.Action != nil {
+				pol.Action = *in.Action
 			}
 			if in.Entries != nil {
 				for _, e := range *in.Entries {

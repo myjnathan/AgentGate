@@ -121,6 +121,32 @@ func TestEgressPolicyAPI(t *testing.T) {
 		t.Fatalf("rejected PUT must not change entries, got %d", len(entries))
 	}
 
+	// F45 slice 3: the drift disposition. The default is
+	// downgrade (the F40 config_action default); an admin can
+	// pick any rung, and an unknown rung is rejected without
+	// touching the stored policy.
+	code, v = call("GET", "/api/egress", adminSess, nil)
+	if v["action"] != "downgrade" {
+		t.Fatalf("default action = %v, want downgrade", v["action"])
+	}
+	code, v = call("PUT", "/api/egress", adminSess, map[string]any{"action": "block_sensitive"})
+	if code != 200 || v["action"] != "block_sensitive" {
+		t.Fatalf("PUT action block_sensitive: got %d %v", code, v)
+	}
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"action": "ban"}); code != 400 {
+		t.Fatalf("PUT unknown action: got %d, want 400", code)
+	}
+	code, v = call("GET", "/api/egress", adminSess, nil)
+	if v["action"] != "block_sensitive" {
+		t.Fatalf("rejected PUT must not change action, got %v", v["action"])
+	}
+	// Partial update: changing the entries keeps the action.
+	code, v = call("PUT", "/api/egress", adminSess, map[string]any{
+		"entries": []map[string]any{{"kind": "domain", "value": "gw.corp.example"}}})
+	if code != 200 || v["action"] != "block_sensitive" {
+		t.Fatalf("PUT entries must keep action: got %d %v", code, v)
+	}
+
 	// The update is audited (counts only — no endpoint values in
 	// the detail beyond what the policy itself holds).
 	code, aud := call("GET", "/api/audit?kind=egress", adminSess, nil)
@@ -141,7 +167,7 @@ func TestEgressPolicyAPI(t *testing.T) {
 
 	// Reset to the default so later tests start clean.
 	if code, _ := call("PUT", "/api/egress", adminSess,
-		map[string]any{"enabled": true, "entries": []any{}}); code != 200 {
+		map[string]any{"enabled": true, "entries": []any{}, "action": "downgrade"}); code != 200 {
 		t.Fatalf("reset policy: got %d", code)
 	}
 }

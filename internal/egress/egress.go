@@ -73,13 +73,25 @@ type Entry struct {
 }
 
 // Policy is the persisted egress policy: the manual entries plus
-// the enabled flag. Channel-derived entries are computed at read
-// time, never stored.
+// the enabled flag, plus the disposition (slice 3) applied when a
+// terminal drifts — the same four-rung ladder F38/F40 use
+// (observe / warn / downgrade / block_sensitive, empty = downgrade).
+// Channel-derived entries are computed at read time, never stored.
 type Policy struct {
 	Enabled   bool      `json:"enabled"`
 	Entries   []Entry   `json:"entries,omitempty"`
+	Action    string    `json:"action,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
+}
+
+// ActionOrDefault returns the policy's drift disposition, defaulting
+// to downgrade (the F40 config_action default) when unset.
+func ActionOrDefault(p Policy) string {
+	if p.Action == "" {
+		return "downgrade"
+	}
+	return p.Action
 }
 
 // DefaultPolicy is the out-of-the-box policy: enforcement on, no
@@ -128,9 +140,14 @@ func ValidateEntry(e Entry) error {
 	return nil
 }
 
-// ValidatePolicy checks a whole policy: entry shapes, the cap, and
-// no duplicate (kind, value, tier) triples.
+// ValidatePolicy checks a whole policy: entry shapes, the cap, no
+// duplicate (kind, value, tier) triples, and a known disposition.
 func ValidatePolicy(p Policy) error {
+	switch p.Action {
+	case "", "observe", "warn", "downgrade", "block_sensitive":
+	default:
+		return fmt.Errorf("invalid egress action %q (observe|warn|downgrade|block_sensitive)", p.Action)
+	}
 	if len(p.Entries) > MaxEntries {
 		return fmt.Errorf("too many egress entries (max %d)", MaxEntries)
 	}

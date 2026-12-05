@@ -615,6 +615,17 @@ type Terminal struct {
 	// only, never content. Empty when every reported
 	// connection is allowlisted or none was reported.
 	EgressConnDrift []string `json:"egress_conn_drift,omitempty"`
+	// EgressAction is the F45 slice 3 disposition currently in
+	// force for this terminal ("" = none): observe / warn /
+	// downgrade / block_sensitive, from the egress policy's
+	// action. It is set by the latest heartbeat whenever either
+	// egress signal drifts (off-list model endpoint or off-list
+	// connections) and cleared by a clean heartbeat
+	// (auto-remediation, same as the F38 plugin and F40 config
+	// dispositions); the gateway and MCP server read it on every
+	// call, so the disposition bites (and lifts) without waiting
+	// for the next login.
+	EgressAction string `json:"egress_action,omitempty"`
 }
 
 // Status derives freshness from the last heartbeat's age.

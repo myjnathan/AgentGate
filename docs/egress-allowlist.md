@@ -36,9 +36,15 @@
 - 服务端：心跳 `egress_connections` 字段（`terminal.Heartbeat`），形状校验（上限 64、来源合法）；`internal/api/terminals.go` 在心跳处理中重判并存入终端记录（`EgressConnections` 含裁决、`EgressConnDrift` 违规清单），违规时沿用同一原因码进 `DriftReasons`；告警按上述「只在新出现时触发一次」规则；心跳响应回 `egress_conn_drift`。策略关闭时不判定、不存储（功能关闭，与切片 1 同口径）。
 - 管理台：终端清单漂移格除 `egress: <端点>` 外，对摘要中每条违规连接再出一枚 pill（`egress: <端点> (<进程>)`，无进程时只显示端点）；出口页描述同步更新（中英双语）。
 
+## 切片 3（2026-12-05）：降级处置（与 F40 处置梯度联动）
+
+- 出口策略新增 `action` 字段（`observe` / `warn` / `downgrade` / `block_sensitive`，空值默认 `downgrade`，与 F40 的 `config_action` 默认值一致）：任一出口信号漂移（名单外模型端点或名单外连接摘要）即按该处置执行；干净心跳自动清除（与 F38 插件、F40 配置基线同一口径）。`GET/PUT /api/egress` 读写该字段（非法值 400、部分更新保留原值、响应总返回生效值）。
+- 终端记录新增 `EgressAction`（`store.EgressActionFor` 供网关/MCP 每次调用时读取，与 `PluginActionFor`/`ConfigActionFor` 同款实时口径）；心跳响应回 `egress_action`。处置变迁审计：`terminal_egress_action`（含 action + 端点/连接），清除时沿用已有的 `terminal_egress_remediated` 事件（明细补 `previous_action`，不另发第二条清除事件——漂移与处置同时清除）；`terminal_egress_action` 本身不告警（首次漂移的告警已覆盖）。
+- 执行面与 F38/F40 完全平行：网关把出口处置纳入生效等级计算（downgrade/block_sensitive 时按自带级处理），机密调用 403 理由码 `egress_policy`（与 `plugin_policy`/`config_baseline` 并列、可区分）；MCP 的 `tools/list` 与 `tools/call` 在 block_sensitive 时隐藏/拒绝知识工具，理由码 `egress_block_sensitive`。例外放行（F24）不豁免出口处置（与插件/配置处置一致）；Dry-run 不豁免（端侧自检拒发本就与 Dry-run 无关）。
+- 管理台：出口页新增「违规处置」下拉（四档 + 梯度说明），终端清单漂移格显示当前处置（与 `config_action` 同款红字）；中英双语新增 6 键。
+
 ## 切片 1 未做的事（后续切片）
 
-- 降级处置：本切片只记漂移 + 告警，不自动降级终端等级（与 F40 配置基线的处置梯度联动，待切片 3 定）。
 - 渠道派生条目的等级分档：渠道主机目前对全部等级生效，不按渠道 `max_data_level` 区分。
 
 ## 诚实边界（明说）

@@ -73,7 +73,9 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	var prevConfigDrift []string
 	var prevEgressDrift string
 	var prevEgressConnDrift []string
+	var prevEgressAction string
 	var newConnHosts []string
+	var egressActionChanged, egressDriftChanged bool
 	var prevShadow []shadow.DetectedAgent
 	var newShadow []shadow.DetectedAgent
 	var pluginUnknown []string
@@ -96,6 +98,7 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		prevDrift = append([]string(nil), rec.DriftReasons...)
 		prevEgressDrift = rec.EgressDrift
 		prevEgressConnDrift = append([]string(nil), rec.EgressConnDrift...)
+		prevEgressAction = rec.EgressAction
 		prevPluginAction = rec.PluginAction
 		prevPluginReasons = append([]string(nil), rec.PluginReasons...)
 		prevPluginUnknown = append([]string(nil), rec.PluginUnknown...)
@@ -235,6 +238,25 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		} else {
 			rec.EgressConnections = nil
 			rec.EgressConnDrift = nil
+		}
+		// F45 slice 3: the disposition in force. Either egress
+		// signal drifting takes the policy's action (default
+		// downgrade); a clean heartbeat clears it
+		// (auto-remediation, same as the F38 plugin and F40
+		// config dispositions). A disabled policy clears both
+		// drift fields above, so the action clears with them;
+		// an admin changing the policy action re-grades a still
+		// drifting terminal on its next heartbeat.
+		egressDrifted := rec.EgressDrift != "" || len(rec.EgressConnDrift) > 0
+		newEgressAction := ""
+		if egressDrifted {
+			newEgressAction = egress.ActionOrDefault(egress.PolicyOrDefault(st.EgressPolicy))
+		}
+		egressActionChanged = newEgressAction != prevEgressAction
+		egressDriftChanged = rec.EgressDrift != prevEgressDrift ||
+			strings.Join(rec.EgressConnDrift, ",") != strings.Join(prevEgressConnDrift, ",")
+		if egressActionChanged {
+			rec.EgressAction = newEgressAction
 		}
 		// F38 slice 3: the terminal owner's approved plugin
 		// exceptions are honoured here, so a waived plugin stops
@@ -378,8 +400,34 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		if len(prevEgressConnDrift) > 0 {
 			d["previous_connections"] = strings.Join(prevEgressConnDrift, ",")
 		}
+		// F45 slice 3: a disposition in force at clear time is
+		// named here, so the remediation event also closes the
+		// action (no second remediation event, unlike the
+		// plugin/config pattern — drift and action clear together).
+		if prevEgressAction != "" {
+			d["previous_action"] = prevEgressAction
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_egress_remediated", Decision: "allow", Detail: d})
+	}
+	// F45 slice 3: egress disposition transitions are audited on
+	// their own, mirroring the plugin/config dispositions — drift
+	// alone does not say which rung of the ladder is in force, and
+	// a terminal already drifted for other reasons would otherwise
+	// escalate silently. The action event is not alerted (the
+	// drift alert covers first entry); remediation rides the
+	// terminal_egress_remediated event above.
+	if rec.EgressAction != "" && (egressActionChanged || egressDriftChanged) {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version,
+			"action": rec.EgressAction}
+		if rec.EgressDrift != "" {
+			d["endpoint"] = rec.EgressDrift
+		}
+		if len(rec.EgressConnDrift) > 0 {
+			d["connections"] = strings.Join(rec.EgressConnDrift, ",")
+		}
+		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
+			Kind: "terminal", Action: "terminal_egress_action", Decision: "allow", Detail: d})
 	}
 	// F38 slice 2: plugin disposition transitions are audited on
 	// their own — drift alone does not say which rung of the ladder
@@ -491,7 +539,9 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		"egress_drift": rec.EgressDrift,
 		// The off-list connection hosts (backlog F45 slice 2).
 		"egress_conn_drift": egressConnDrift,
-		"last_seen":         rec.LastSeen,
+		// The disposition in force, if any (backlog F45 slice 3).
+		"egress_action": rec.EgressAction,
+		"last_seen":     rec.LastSeen,
 		// The sidecar learns its server-authoritative tier here
 		// (backlog F42): a downgraded token tightens directory
 		// decisions on the endpoint without any config change.
