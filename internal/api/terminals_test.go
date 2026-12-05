@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -981,5 +982,220 @@ func TestTerminalHeartbeatConfigBaseline(t *testing.T) {
 	}
 	if code, _ := call("DELETE", "/api/attestation/policies/codex", adminSess, nil); code != 200 {
 		t.Fatalf("delete baseline policy: got %d", code)
+	}
+}
+
+// F45 slice 2: heartbeat connection summaries are judged
+// server-side against the effective allowlist; off-list hosts
+// drift with the same reason code as the model endpoint, the
+// judged summary is stored on the terminal record, and the
+// egress alert fires once per newly seen host (not once per
+// heartbeat) and clears when the summary comes back clean.
+func TestTerminalHeartbeatEgressConnections(t *testing.T) {
+	srv, _, adminSess, empSess := setupTokensAPI(t)
+
+	call := func(method, path, auth string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf *bytes.Buffer
+		if body != nil {
+			b, _ := json.Marshal(body)
+			buf = bytes.NewBuffer(b)
+		} else {
+			buf = bytes.NewBuffer(nil)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, buf)
+		req.Header.Set("Content-Type", "application/json")
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	mintToken := func(agent, tier string) string {
+		t.Helper()
+		_, start := call("POST", "/api/setup/device/start", "", map[string]any{"agent_type": agent, "tier": tier})
+		code, _ := start["code"].(string)
+		secret, _ := start["secret"].(string)
+		if code == "" || secret == "" {
+			t.Fatalf("device start failed: %v", start)
+		}
+		if s, _ := call("POST", "/api/device/approve", empSess, map[string]any{"code": code, "device_name": "test"}); s != 200 {
+			t.Fatalf("device approve: got %d", s)
+		}
+		_, poll := call("POST", "/api/setup/device/poll", "", map[string]any{"code": code, "secret": secret})
+		tok, _ := poll["token"].(string)
+		if tok == "" {
+			t.Fatalf("device poll returned no token: %v", poll)
+		}
+		return tok
+	}
+	hb := func(tok string, extra map[string]any) (int, map[string]any) {
+		body := map[string]any{"version": "1.0.0", "config_hash": "abababababababababababababababababababababababababababababababab",
+			"plugins": []string{}, "guard_applied": true, "os": "linux"}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return call("POST", "/api/terminals/heartbeat", tok, body)
+	}
+	terminalEvents := func(action string) []map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest("GET", srv.URL+"/api/audit/export?kind=terminal", nil)
+		req.Header.Set("Authorization", "Bearer "+adminSess)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("export line is not JSON: %q", line)
+			}
+			if ev["action"] == action {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	hasReason := func(out map[string]any, code string) bool {
+		reasons, _ := out["drift_reasons"].([]any)
+		for _, r := range reasons {
+			if r == code {
+				return true
+			}
+		}
+		return false
+	}
+	strs := func(v any) []string {
+		list, _ := v.([]any)
+		out := make([]string, 0, len(list))
+		for _, e := range list {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	// Allowlist: one domain, one BYOA CIDR, one managed-only CIDR.
+	if code, _ := call("PUT", "/api/egress", adminSess, map[string]any{"entries": []any{
+		map[string]any{"kind": "domain", "value": "api.example.com"},
+		map[string]any{"kind": "cidr", "value": "10.20.0.0/16", "tier": "byoa"},
+		map[string]any{"kind": "cidr", "value": "10.30.0.0/16", "tier": "managed"},
+	}}); code != 200 {
+		t.Fatalf("PUT /api/egress: got %d", code)
+	}
+	tok := mintToken("codex", "byoa")
+	conns := []any{
+		map[string]any{"endpoint": "api.example.com", "process": "codex", "hits": 2, "source": "guard"},
+		map[string]any{"endpoint": "rogue.example", "process": "codex", "hits": 1, "source": "guard"},
+		map[string]any{"endpoint": "203.0.113.9", "process": "codex", "hits": 1, "source": "os"},
+		map[string]any{"endpoint": "10.20.3.4", "process": "codex", "hits": 1, "source": "os"},
+		map[string]any{"endpoint": "10.30.1.1", "process": "codex", "hits": 1, "source": "os"},
+		map[string]any{"endpoint": "127.0.0.1", "hits": 3, "source": "os"},
+	}
+	code, out := hb(tok, map[string]any{"egress_connections": conns})
+	if code != 200 {
+		t.Fatalf("heartbeat with connections: got %d %v", code, out)
+	}
+	if !hasReason(out, "egress_endpoint_not_allowlisted") {
+		t.Fatalf("off-list connections must drift, got %v", out["drift_reasons"])
+	}
+	wantDrift := []string{"10.30.1.1", "203.0.113.9", "rogue.example"}
+	if got := strs(out["egress_conn_drift"]); fmt.Sprint(got) != fmt.Sprint(wantDrift) {
+		t.Fatalf("egress_conn_drift = %v, want %v", got, wantDrift)
+	}
+	// The first drift is covered by terminal_drift (which
+	// carries the connections in its detail); the dedicated
+	// egress event must not double-fire on the same heartbeat.
+	if evs := terminalEvents("terminal_drift"); len(evs) != 1 {
+		t.Fatalf("terminal_drift events = %d, want 1", len(evs))
+	} else if det, _ := evs[0]["detail"].(map[string]any); det["egress_connections"] != "10.30.1.1,203.0.113.9,rogue.example" {
+		t.Fatalf("terminal_drift detail must name the connections, got %v", det)
+	}
+	if evs := terminalEvents("terminal_egress_drift"); len(evs) != 0 {
+		t.Fatalf("terminal_egress_drift must not double-fire with terminal_drift, got %d", len(evs))
+	}
+	// The stored summary carries the server's verdict per entry.
+	code, list := call("GET", "/api/terminals", adminSess, nil)
+	if code != 200 {
+		t.Fatalf("list terminals: got %d", code)
+	}
+	terms, _ := list["terminals"].([]any)
+	if len(terms) != 1 {
+		t.Fatalf("terminals = %d, want 1", len(terms))
+	}
+	rec, _ := terms[0].(map[string]any)
+	stored, _ := rec["egress_connections"].([]any)
+	if len(stored) != 6 {
+		t.Fatalf("stored connections = %d, want 6", len(stored))
+	}
+	wantAllowed := map[string]bool{"api.example.com": true, "rogue.example": false,
+		"203.0.113.9": false, "10.20.3.4": true, "10.30.1.1": false, "127.0.0.1": true}
+	for _, e := range stored {
+		m, _ := e.(map[string]any)
+		ep, _ := m["endpoint"].(string)
+		if m["allowed"] != wantAllowed[ep] {
+			t.Fatalf("stored %s allowed=%v, want %v", ep, m["allowed"], wantAllowed[ep])
+		}
+	}
+	// A second heartbeat with one new off-list host fires the
+	// dedicated egress event exactly once, naming only the new
+	// host; repeating it fires nothing more.
+	conns2 := append(append([]any{}, conns...),
+		map[string]any{"endpoint": "evil.example", "process": "codex", "hits": 1, "source": "guard"})
+	if code, out := hb(tok, map[string]any{"egress_connections": conns2}); code != 200 || !hasReason(out, "egress_endpoint_not_allowlisted") {
+		t.Fatalf("second heartbeat: got %d %v", code, out)
+	}
+	if evs := terminalEvents("terminal_egress_drift"); len(evs) != 1 {
+		t.Fatalf("terminal_egress_drift events = %d, want 1", len(evs))
+	} else if det, _ := evs[0]["detail"].(map[string]any); det["connections"] != "evil.example" {
+		t.Fatalf("egress event must name only the new host, got %v", det)
+	}
+	if code, _ := hb(tok, map[string]any{"egress_connections": conns2}); code != 200 {
+		t.Fatalf("repeat heartbeat: got %d", code)
+	}
+	if evs := terminalEvents("terminal_egress_drift"); len(evs) != 1 {
+		t.Fatalf("repeat heartbeat must not re-fire, got %d events", len(evs))
+	}
+	// A clean heartbeat clears the drift and records remediation.
+	code, out = hb(tok, map[string]any{"egress_connections": []any{}})
+	if code != 200 {
+		t.Fatalf("clean heartbeat: got %d %v", code, out)
+	}
+	if reasons, _ := out["drift_reasons"].([]any); len(reasons) != 0 {
+		t.Fatalf("clean heartbeat must clear drift, got %v", reasons)
+	}
+	if got := strs(out["egress_conn_drift"]); len(got) != 0 {
+		t.Fatalf("clean heartbeat must clear conn drift, got %v", got)
+	}
+	if evs := terminalEvents("terminal_egress_remediated"); len(evs) != 1 {
+		t.Fatalf("terminal_egress_remediated events = %d, want 1", len(evs))
+	} else if det, _ := evs[0]["detail"].(map[string]any); det["previous_connections"] == nil || !strings.Contains(det["previous_connections"].(string), "rogue.example") {
+		t.Fatalf("remediation must name the previous connections, got %v", det)
+	}
+	// Validation: over-cap and bad source are rejected.
+	many := make([]any, 0, 65)
+	for i := 0; i < 65; i++ {
+		many = append(many, map[string]any{"endpoint": "x.example", "source": "guard"})
+	}
+	if code, _ := hb(tok, map[string]any{"egress_connections": many}); code != 400 {
+		t.Fatalf("over-cap connections: want 400, got %d", code)
+	}
+	if code, _ := hb(tok, map[string]any{"egress_connections": []any{
+		map[string]any{"endpoint": "x.example", "source": "sidecar"}}}); code != 400 {
+		t.Fatalf("bad connection source: want 400, got %d", code)
 	}
 }

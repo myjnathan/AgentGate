@@ -65,6 +65,7 @@ package sidecar
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -419,9 +420,18 @@ type Server struct {
 	// policy snapshot whenever it is (re)loaded: whether the
 	// snapshot carries an allowlist, whether the configured
 	// gateway URL is on it, and the off-list host when not.
-	egressChecked  bool
-	egressOK       bool
-	egressHost     string
+	egressChecked bool
+	egressOK      bool
+	egressHost    string
+	// dialMu / dialed record every host this process dials
+	// (backlog F45 slice 2): the guard's own dials are the
+	// ground-truth half of the connection summary — exact
+	// hostnames, unlike the OS table's raw IPs. procRoot is
+	// the /proc root the OS connection scan reads ("/proc" in
+	// production).
+	dialMu         sync.Mutex
+	dialed         map[string]int64
+	procRoot       string
 	binaryHash     string
 	heartbeatEvery time.Duration // <=0 disables heartbeats
 	done           chan struct{}
@@ -452,6 +462,7 @@ func New(cfg Config) (*Server, error) {
 		client:         &http.Client{Timeout: 10 * time.Minute},
 		shortCli:       &http.Client{Timeout: 10 * time.Second},
 		started:        time.Now(),
+		procRoot:       "/proc",
 		policy:         terminal.NewPolicySnapshot(cfg.BannedWords, cfg.CustomWords, cfg.DryRun, ""),
 		policySource:   "local",
 		heartbeatEvery: interval,
@@ -469,7 +480,87 @@ func New(cfg Config) (*Server, error) {
 			s.binaryHash = hex.EncodeToString(sum[:])
 		}
 	}
+	// Both outbound clients share one recording transport
+	// (backlog F45 slice 2): every host this process dials is
+	// counted for the connection summary. Cloned from the
+	// default transport, so proxy and TLS settings stay stock.
+	tr := s.dialTransport()
+	s.client.Transport = tr
+	s.shortCli.Transport = tr
 	return s, nil
+}
+
+// dialTransport clones the default transport and records every
+// host this process dials. The recording happens before the
+// dial, so a refused or unreachable host still counts as
+// dialled — the summary reports intent, not success.
+func (s *Server) dialTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	orig := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		s.recordDial(addr)
+		return orig(ctx, network, addr)
+	}
+	return tr
+}
+
+// recordDial counts one dial to host (port stripped, normalized
+// through the same funnel the allowlist matcher uses, so a host
+// written two ways can never dodge the summary).
+func (s *Server) recordDial(addr string) {
+	host, err := egress.NormalizeHost(addr)
+	if err != nil {
+		return
+	}
+	s.dialMu.Lock()
+	if s.dialed == nil {
+		s.dialed = map[string]int64{}
+	}
+	s.dialed[host]++
+	s.dialMu.Unlock()
+}
+
+// dialedSnapshot copies the guard's dialled hosts since the last
+// successful heartbeat, as source "guard" summaries. The buffer
+// is cleared only on a successful heartbeat (see sendHeartbeat),
+// so a failed heartbeat retries the same summaries instead of
+// dropping them — the dirReads pattern.
+func (s *Server) dialedSnapshot() []egress.ConnectionSummary {
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
+	if len(s.dialed) == 0 {
+		return nil
+	}
+	out := make([]egress.ConnectionSummary, 0, len(s.dialed))
+	for host, hits := range s.dialed {
+		out = append(out, egress.ConnectionSummary{Endpoint: host, Hits: int(hits), Source: egress.SourceGuard})
+	}
+	return out
+}
+
+// agentProcessSet is the lowercase basename set of known agent
+// processes (backlog F43 signatures): the OS connection scan
+// only attributes connections to these, so other software's
+// traffic never enters a heartbeat.
+func agentProcessSet() map[string]bool {
+	out := map[string]bool{}
+	for _, sig := range shadow.DefaultSignatures() {
+		for _, p := range sig.ProcessNames {
+			out[strings.ToLower(p)] = true
+		}
+	}
+	return out
+}
+
+// egressConnectionsSnapshot merges the guard's own dials with the
+// OS-observed agent connections for the next heartbeat (backlog
+// F45 slice 2). The OS scan is Linux-only and best-effort: on
+// other platforms, or when the table cannot be read, only the
+// guard's dials are reported.
+func (s *Server) egressConnectionsSnapshot() []egress.ConnectionSummary {
+	conns := s.dialedSnapshot()
+	conns = append(conns, egress.ScanOSConnections(s.procRoot, os.Getpid(), agentProcessSet())...)
+	return egress.NormalizeConnections(conns)
 }
 
 // StartBackground loads the cached policy (if any) and starts the
@@ -782,6 +873,10 @@ func (s *Server) sendHeartbeat() error {
 		DirReads:     s.dirReadsSnapshot(),
 		Shadow:       shadow.Scan(shadow.OSFilesystem(), home, runtime.GOOS, procs, shadow.DefaultSignatures()),
 		Egress:       s.egressReport(),
+		// F45 slice 2: the connection summary — hosts this
+		// process dialled plus OS-observed agent connections.
+		// Host/IP and owning process only, never content.
+		EgressConnections: s.egressConnectionsSnapshot(),
 	}
 	body, err := json.Marshal(hb)
 	if err != nil {
@@ -821,6 +916,12 @@ func (s *Server) sendHeartbeat() error {
 		s.tier = hbResp.Tier
 	}
 	s.policyMu.Unlock()
+	// F45 slice 2: the dialled-hosts buffer clears only on a
+	// successful heartbeat, so a failed heartbeat retries the
+	// same summaries instead of dropping them.
+	s.dialMu.Lock()
+	s.dialed = nil
+	s.dialMu.Unlock()
 	return nil
 }
 

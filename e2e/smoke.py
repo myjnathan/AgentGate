@@ -2394,6 +2394,28 @@ def main():
                      "guard_applied": True, "os": "linux"}, token=tok45)
     check("F45 listed endpoint clears egress drift",
           s == 200 and hb45b.get("drift_reasons") == [] and hb45b.get("egress_drift", "") == "")
+    # F45 slice 2: heartbeat connection summaries — judged
+    # server-side; off-list hosts drift, clean ones clear.
+    s, hb45c = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://api.example.com/v1"},
+                    "egress_connections": [
+                        {"endpoint": "api.example.com", "process": "codex", "hits": 2, "source": "guard"},
+                        {"endpoint": "rogue-conn.example", "process": "codex", "hits": 1, "source": "guard"},
+                        {"endpoint": "203.0.113.9", "process": "codex", "hits": 1, "source": "os"},
+                        {"endpoint": "127.0.0.1", "hits": 3, "source": "os"}]},
+                   token=tok45)
+    check("F45 off-list connections drift in one heartbeat",
+          s == 200 and "egress_endpoint_not_allowlisted" in hb45c.get("drift_reasons", [])
+          and hb45c.get("egress_conn_drift") == ["203.0.113.9", "rogue-conn.example"])
+    s, hb45d = call("/api/terminals/heartbeat",
+                   {"version": "1.0.0", "config_hash": "ab" * 32, "plugins": [],
+                    "config": {"model_endpoint": "https://api.example.com/v1"},
+                    "egress_connections": [
+                        {"endpoint": "api.example.com", "process": "codex", "hits": 1, "source": "guard"}]},
+                   token=tok45)
+    check("F45 clean connection summary clears egress drift",
+          s == 200 and hb45d.get("drift_reasons") == [] and hb45d.get("egress_conn_drift") == [])
     s, eg = call("/api/egress", {"entries": [], "enabled": True},
                  token=alogin["session"], method="PUT")
     check("F45 egress policy reset to default",

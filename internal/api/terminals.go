@@ -72,6 +72,8 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	var prevConfigAction string
 	var prevConfigDrift []string
 	var prevEgressDrift string
+	var prevEgressConnDrift []string
+	var newConnHosts []string
 	var prevShadow []shadow.DetectedAgent
 	var newShadow []shadow.DetectedAgent
 	var pluginUnknown []string
@@ -93,6 +95,7 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		}
 		prevDrift = append([]string(nil), rec.DriftReasons...)
 		prevEgressDrift = rec.EgressDrift
+		prevEgressConnDrift = append([]string(nil), rec.EgressConnDrift...)
 		prevPluginAction = rec.PluginAction
 		prevPluginReasons = append([]string(nil), rec.PluginReasons...)
 		prevPluginUnknown = append([]string(nil), rec.PluginUnknown...)
@@ -201,6 +204,38 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		if egressHost != "" && !containsString(rec.DriftReasons, egress.ReasonNotAllowlisted) {
 			rec.DriftReasons = append(rec.DriftReasons, egress.ReasonNotAllowlisted)
 		}
+		// F45 slice 2: connection summaries. The server
+		// re-judges every entry against its own effective list
+		// — that verdict is authoritative and covers a stale
+		// or tampered sidecar. Off-list hosts join the same
+		// drift reason code as the model endpoint, so one code
+		// means "endpoint not allowlisted" wherever the
+		// evidence came from. A disabled policy clears both
+		// fields (feature off, same as slice 1); no reported
+		// connections means no evidence, never a drift.
+		if egress.PolicyOrDefault(st.EgressPolicy).Enabled {
+			judged, offList := egress.JudgeConnections(egressEffective(st),
+				egress.NormalizeConnections(hb.EgressConnections), tier)
+			rec.EgressConnections = judged
+			if len(rec.EgressConnections) == 0 {
+				rec.EgressConnections = nil
+			}
+			rec.EgressConnDrift = offList
+			if len(rec.EgressConnDrift) == 0 {
+				rec.EgressConnDrift = nil
+			}
+			for _, h := range offList {
+				if !containsString(prevEgressConnDrift, h) {
+					newConnHosts = append(newConnHosts, h)
+				}
+			}
+			if len(offList) > 0 && !containsString(rec.DriftReasons, egress.ReasonNotAllowlisted) {
+				rec.DriftReasons = append(rec.DriftReasons, egress.ReasonNotAllowlisted)
+			}
+		} else {
+			rec.EgressConnections = nil
+			rec.EgressConnDrift = nil
+		}
 		// F38 slice 3: the terminal owner's approved plugin
 		// exceptions are honoured here, so a waived plugin stops
 		// drifting (and its disposition clears) until the
@@ -302,27 +337,47 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		if rec.EgressDrift != "" {
 			d["egress_endpoint"] = rec.EgressDrift
 		}
+		// F45 slice 2: the off-list connection hosts, so the
+		// drift alert names them too.
+		if len(rec.EgressConnDrift) > 0 {
+			d["egress_connections"] = strings.Join(rec.EgressConnDrift, ",")
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_drift", Decision: "allow", Detail: d})
 	} else if !driftNow && driftWas {
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_drift_cleared", Decision: "allow", Detail: detail})
 	}
-	// F45 slice 1: egress drift transitions get their own
+	// F45 slice 1+2: egress drift transitions get their own
 	// alertable event when terminal_drift above did not already
 	// cover them — a terminal already drifted for other reasons
 	// would otherwise pick up an egress violation silently (the
-	// same gap the plugin-unknown event closes). Remediation is
-	// always recorded, so the fix stays visible while other drift
-	// remains.
-	if rec.EgressDrift != "" && prevEgressDrift == "" && !(driftNow && !driftWas) {
-		d := map[string]string{"agent_type": agentType, "version": hb.Version,
-			"endpoint": rec.EgressDrift}
+	// same gap the plugin-unknown event closes). The transition
+	// covers both signals: a newly off-list model endpoint and
+	// newly seen off-list connections, in one event per
+	// heartbeat. Remediation is always recorded, so the fix
+	// stays visible while other drift remains.
+	egressAppeared := (rec.EgressDrift != "" && prevEgressDrift == "") || len(newConnHosts) > 0
+	egressCleared := rec.EgressDrift == "" && len(rec.EgressConnDrift) == 0 &&
+		(prevEgressDrift != "" || len(prevEgressConnDrift) > 0)
+	if egressAppeared && !(driftNow && !driftWas) {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version}
+		if rec.EgressDrift != "" && prevEgressDrift == "" {
+			d["endpoint"] = rec.EgressDrift
+		}
+		if len(newConnHosts) > 0 {
+			d["connections"] = strings.Join(newConnHosts, ",")
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_egress_drift", Decision: "allow", Detail: d})
-	} else if rec.EgressDrift == "" && prevEgressDrift != "" {
-		d := map[string]string{"agent_type": agentType, "version": hb.Version,
-			"previous_endpoint": prevEgressDrift}
+	} else if egressCleared {
+		d := map[string]string{"agent_type": agentType, "version": hb.Version}
+		if prevEgressDrift != "" {
+			d["previous_endpoint"] = prevEgressDrift
+		}
+		if len(prevEgressConnDrift) > 0 {
+			d["previous_connections"] = strings.Join(prevEgressConnDrift, ",")
+		}
 		a.audit.Append(audit.Event{Actor: u.Username, ActorID: u.ID, AgentType: agentType,
 			Kind: "terminal", Action: "terminal_egress_remediated", Decision: "allow", Detail: d})
 	}
@@ -421,6 +476,10 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 	if configUnverified == nil {
 		configUnverified = []string{}
 	}
+	egressConnDrift := rec.EgressConnDrift
+	if egressConnDrift == nil {
+		egressConnDrift = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"terminal_id": rec.ID, "status": rec.Status(now), "drift_reasons": drift,
 		"version_warnings": warnings,
@@ -430,7 +489,9 @@ func (a *API) terminalHeartbeat(w http.ResponseWriter, r *http.Request, u *store
 		// The off-list endpoint host (backlog F45 slice 1): the
 		// reason code alone does not say which host drifted.
 		"egress_drift": rec.EgressDrift,
-		"last_seen":    rec.LastSeen,
+		// The off-list connection hosts (backlog F45 slice 2).
+		"egress_conn_drift": egressConnDrift,
+		"last_seen":         rec.LastSeen,
 		// The sidecar learns its server-authoritative tier here
 		// (backlog F42): a downgraded token tightens directory
 		// decisions on the endpoint without any config change.
