@@ -103,6 +103,7 @@ import (
 	"github.com/myjnathan/agentgate/internal/auth"
 	"github.com/myjnathan/agentgate/internal/backup"
 	"github.com/myjnathan/agentgate/internal/distrib"
+	"github.com/myjnathan/agentgate/internal/egress"
 	"github.com/myjnathan/agentgate/internal/federation"
 	"github.com/myjnathan/agentgate/internal/folderkb"
 	"github.com/myjnathan/agentgate/internal/gateway"
@@ -487,14 +488,26 @@ func main() {
 		// access and the knowledge base can never disagree about
 		// a folder's level. Disabled folders are not distributed.
 		var dirs []terminal.DirMapping
+		// F45 slice 1: the effective egress allowlist rides the
+		// same snapshot — manual entries plus the hosts of the
+		// enabled channels, so the terminal list and the channel
+		// registry can never disagree about model endpoints.
+		var baseURLs []string
+		pol := egress.DefaultPolicy()
 		st.Read(func(s *store.State) {
 			for _, src := range s.KBFolderSources {
 				if src.Enabled {
 					dirs = append(dirs, terminal.DirMapping{Name: src.Name, Level: src.Level.String()})
 				}
 			}
+			for _, ch := range s.Channels {
+				if !ch.Disabled {
+					baseURLs = append(baseURLs, ch.BaseURL)
+				}
+			}
+			pol = egress.PolicyOrDefault(s.EgressPolicy)
 		})
-		return snap.WithDirectories(dirs)
+		return snap.WithDirectories(dirs).WithEgress(egress.EffectiveEntries(pol, baseURLs), pol.Enabled)
 	})
 	// Exception approval flow (backlog F24): top-secret exceptions
 	// stay closed unless the operator explicitly opts in — the

@@ -240,6 +240,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/plugin/policies/{id}", a.requireAdmin(a.getPluginPolicy))
 	mux.HandleFunc("PUT /api/plugin/policies/{id}", a.requireAdmin(a.updatePluginPolicy))
 	mux.HandleFunc("DELETE /api/plugin/policies/{id}", a.requireAdmin(a.deletePluginPolicy))
+	// Terminal egress allowlist (backlog F45, slice 1).
+	mux.HandleFunc("GET /api/egress", a.requireAdmin(a.getEgress))
+	mux.HandleFunc("PUT /api/egress", a.requireAdmin(a.putEgress))
 	mux.HandleFunc("GET /api/packages", a.requireAdmin(a.listPackages))
 	mux.HandleFunc("POST /api/packages", a.requireAdmin(a.uploadPackage))
 	mux.HandleFunc("POST /api/packages/uploads", a.requireAdmin(a.initUpload))

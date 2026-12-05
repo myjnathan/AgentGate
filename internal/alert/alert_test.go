@@ -31,6 +31,8 @@ func TestFromEventClassification(t *testing.T) {
 		{"terminal drift warns", audit.Event{Kind: "terminal", Action: "terminal_drift"}, true, "warning"},
 		{"unknown plugin warns", audit.Event{Kind: "terminal", Action: "terminal_plugin_unknown"}, true, "warning"},
 		{"dir read denial warns", audit.Event{Kind: "terminal", Action: "terminal_dir_read_denied", Decision: "block"}, true, "warning"},
+		{"egress drift warns", audit.Event{Kind: "terminal", Action: "terminal_egress_drift"}, true, "warning"},
+		{"egress remediated does not alert", audit.Event{Kind: "terminal", Action: "terminal_egress_remediated"}, false, ""},
 		{"shadow agent discovery warns", audit.Event{Kind: "terminal", Action: "shadow_agent_detected"}, true, "warning"},
 		{"shadow dismissal does not alert", audit.Event{Kind: "terminal", Action: "shadow_agent_dismissed"}, false, ""},
 		{"shadow restore does not alert", audit.Event{Kind: "terminal", Action: "shadow_agent_restored"}, false, ""},
