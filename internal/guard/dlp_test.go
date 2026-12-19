@@ -290,3 +290,25 @@ func TestRedactorCanonicalIdentity(t *testing.T) {
 		}
 	})
 }
+
+// An 18-digit ID card also matches bank_card_like; Redact must drop the
+// overlapping span instead of replacing both and corrupting the text
+// around them. Found by the evals/ starter cases (2026-12-19): the
+// redacted output carried a stray invalid UTF-8 byte.
+func TestRedactOverlappingFindings(t *testing.T) {
+	d := NewDetector(nil, nil)
+	text := "员工张伟的身份证号是110101199003071234，请帮我整理他的入职材料清单。"
+	red, mp := Redact(text, d.Scan(text))
+	if strings.Contains(red, "110101199003071234") {
+		t.Fatalf("ID card leaked: %q", red)
+	}
+	if !strings.Contains(red, "，请帮我整理他的入职材料清单。") {
+		t.Fatalf("surrounding text corrupted: %q", red)
+	}
+	if len(mp) != 1 {
+		t.Fatalf("expected exactly one placeholder, got %v", mp)
+	}
+	if restored := Restore(red, mp); restored != text {
+		t.Fatalf("restore round trip failed:\n got %q\nwant %q", restored, text)
+	}
+}

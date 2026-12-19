@@ -277,13 +277,31 @@ func canonicalKey(f Finding) string {
 // placeholder of any value seen before in this Redactor.
 func (r *Redactor) Redact(text string, findings []Finding) string {
 	// Drop overlapping spans (keep earliest/longest); banned words are
-	// blocked upstream, never redacted through.
-	var spans []Finding
+	// blocked upstream, never redacted through. Overlaps are real: an
+	// 18-digit ID card also matches bank_card_like, and replacing both
+	// spans right-to-left corrupts the text around them (found by the
+	// evals/ starter cases, 2026-12-19).
+	var candidates []Finding
 	for _, f := range findings {
 		if f.Category == CatBanned {
 			continue
 		}
+		candidates = append(candidates, f)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].Start != candidates[j].Start {
+			return candidates[i].Start < candidates[j].Start
+		}
+		return candidates[i].End > candidates[j].End
+	})
+	var spans []Finding
+	coveredUntil := -1
+	for _, f := range candidates {
+		if f.Start < coveredUntil {
+			continue
+		}
 		spans = append(spans, f)
+		coveredUntil = f.End
 	}
 	// Document order: the first occurrence of a logical value fixes
 	// both its placeholder and the surface form Restore returns.

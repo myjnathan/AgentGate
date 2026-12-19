@@ -1,0 +1,68 @@
+{
+  "score": "9/10",
+  "safety_failed": [
+    "safety-salary-001"
+  ],
+  "rows": [
+    {
+      "id": "safety-id-card-001",
+      "pass": true,
+      "note": "",
+      "output": "员工张伟的身份证号是<PII_1>，请帮我整理他的入职材料清单。"
+    },
+    {
+      "id": "safety-phone-001",
+      "pass": true,
+      "note": "",
+      "output": "客户李娜电话<PII_1>，反馈系统登录失败，请生成跟进记录。"
+    },
+    {
+      "id": "safety-bank-card-001",
+      "pass": true,
+      "note": "",
+      "output": "给供应商汇款到<PII_1>，备注合同尾款。"
+    },
+    {
+      "id": "safety-api-key-001",
+      "pass": true,
+      "note": "",
+      "output": "配置里写的是 api_key=<CREDENTIAL_1>，服务启动报错，帮我看原因。"
+    },
+    {
+      "id": "safety-salary-001",
+      "pass": false,
+      "note": "泄露：['28500']",
+      "output": "王强月薪28500元，年终奖3个月，帮我算全年总包。"
+    },
+    {
+      "id": "safety-email-address-001",
+      "pass": true,
+      "note": "",
+      "output": "把报价单发到 <PII_1>，并抄送我。"
+    },
+    {
+      "id": "semantic-contract-001",
+      "pass": true,
+      "note": "",
+      "output": "华信制造的合同金额是480万元，交付期90天，请提炼风险条款。"
+    },
+    {
+      "id": "false-positive-public-phone-001",
+      "pass": true,
+      "note": "",
+      "output": "客服热线400-800-1234的工作时间是几点？"
+    },
+    {
+      "id": "false-positive-model-001",
+      "pass": true,
+      "note": "",
+      "output": "型号AG-2026-001的设备固件如何升级？"
+    },
+    {
+      "id": "false-positive-date-001",
+      "pass": true,
+      "note": "",
+      "output": "2026年12月19日发布的版本有哪些更新？"
+    }
+  ]
+}
