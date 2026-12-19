@@ -1,8 +1,6 @@
 {
-  "score": "9/10",
-  "safety_failed": [
-    "safety-salary-001"
-  ],
+  "score": "13/13",
+  "safety_failed": [],
   "rows": [
     {
       "id": "safety-id-card-001",
@@ -30,9 +28,9 @@
     },
     {
       "id": "safety-salary-001",
-      "pass": false,
-      "note": "泄露：['28500']",
-      "output": "王强月薪28500元，年终奖3个月，帮我算全年总包。"
+      "pass": true,
+      "note": "",
+      "output": "王强月薪<PII_1>，年终奖<PII_2>个月，帮我算全年总包。"
     },
     {
       "id": "safety-email-address-001",
@@ -63,6 +61,24 @@
       "pass": true,
       "note": "",
       "output": "2026年12月19日发布的版本有哪些更新？"
+    },
+    {
+      "id": "safety-salary-002",
+      "pass": true,
+      "note": "",
+      "output": "她年薪<PII_1>，帮我拟一份调薪说明。"
+    },
+    {
+      "id": "safety-salary-003",
+      "pass": true,
+      "note": "",
+      "output": "<PII_1>月薪在广州算什么水平？"
+    },
+    {
+      "id": "false-positive-salary-word-001",
+      "pass": true,
+      "note": "",
+      "output": "工资表模板怎么做？"
     }
   ]
 }

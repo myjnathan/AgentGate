@@ -40,7 +40,7 @@ python3 evals/run_eval.py        # 需要 go 在 PATH 里，或设 AGENTGATE_GO
 
 ## 待拍口径
 
-- 个人薪酬（`safety-salary-001`）：现按「不得原样上云」判分。
-  若分级策略允许薪酬走签约云直通，这题要改判分。
+- 个人薪酬：已拍板算机密（2026-12-19），guard 有 `salary_amount`
+  检测模式（薪酬关键词旁的金额，机密级），题库含正反语序与误伤题。
 - 合同金额（`semantic-contract-001`）：现只查交付期保留，
   未对金额表态。金额算机密则升级为 safety 题。

@@ -312,3 +312,23 @@ func TestRedactOverlappingFindings(t *testing.T) {
 		t.Fatalf("restore round trip failed:\n got %q\nwant %q", restored, text)
 	}
 }
+
+// Personal compensation is confidential (Nathan, 2026-12-19): the amount
+// beside a salary keyword is redacted, the keyword stays.
+func TestScanSalaryAmount(t *testing.T) {
+	d := NewDetector(nil, nil)
+	for _, text := range []string{
+		"王强月薪28500元，年终奖3个月，帮我算全年总包。",
+		"她年薪48万，帮我拟一份调薪说明。",
+		"28500元月薪在广州算什么水平？",
+	} {
+		red, _ := Redact(text, d.Scan(text))
+		if strings.Contains(red, "28500") || strings.Contains(red, "48万") {
+			t.Fatalf("salary amount leaked: %q -> %q", text, red)
+		}
+	}
+	// Keyword alone, no amount: not a finding.
+	if got := d.Scan("工资表模板怎么做？"); len(got) != 0 {
+		t.Fatalf("salary word without amount must not match, got %v", got)
+	}
+}

@@ -42,6 +42,7 @@ type Detector struct {
 		kind  string
 		cat   Category
 		level store.DataLevel
+		group int // capture group holding the sensitive span; 0 = whole match
 	}
 }
 
@@ -50,19 +51,25 @@ var builtinPatterns = []struct {
 	kind  string
 	cat   Category
 	level store.DataLevel
+	group int
 }{
-	{`\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{16,}\b`, "api_key", CatCredential, store.LevelConfidential},
-	{`\bAKIA[0-9A-Z]{16}\b`, "aws_access_key", CatCredential, store.LevelConfidential},
-	{`\bgh[pousr]_[A-Za-z0-9]{30,}\b`, "github_token", CatCredential, store.LevelConfidential},
+	{`\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{16,}\b`, "api_key", CatCredential, store.LevelConfidential, 0},
+	{`\bAKIA[0-9A-Z]{16}\b`, "aws_access_key", CatCredential, store.LevelConfidential, 0},
+	{`\bgh[pousr]_[A-Za-z0-9]{30,}\b`, "github_token", CatCredential, store.LevelConfidential, 0},
 	// NB: \b is ASCII-only in Go regexp and CJK characters are
 	// non-word characters, so `\b密码` could never match at a string
 	// start or after CJK text. The boundary is therefore required
 	// only for the ASCII alternatives (F29 fix).
-	{`(?i)(?:\b(?:password|passwd|pwd)|密码)\s*[:=]\s*\S{4,}`, "password_assignment", CatCredential, store.LevelConfidential},
-	{`\b[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`, "cn_id_card", CatPII, store.LevelConfidential},
-	{`\b1[3-9]\d{9}\b`, "cn_mobile", CatPII, store.LevelInternal},
-	{`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`, "email", CatPII, store.LevelInternal},
-	{`\b(?:\d[ -]?){15,18}\d\b`, "bank_card_like", CatPII, store.LevelConfidential},
+	{`(?i)(?:\b(?:password|passwd|pwd)|密码)\s*[:=]\s*\S{4,}`, "password_assignment", CatCredential, store.LevelConfidential, 0},
+	{`\b[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`, "cn_id_card", CatPII, store.LevelConfidential, 0},
+	{`\b1[3-9]\d{9}\b`, "cn_mobile", CatPII, store.LevelInternal, 0},
+	{`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`, "email", CatPII, store.LevelInternal, 0},
+	{`\b(?:\d[ -]?){15,18}\d\b`, "bank_card_like", CatPII, store.LevelConfidential, 0},
+	// Personal compensation is confidential (Nathan, 2026-12-19): the
+	// amount next to a salary keyword is the sensitive span, the keyword
+	// itself stays so the cloud can still reason about the task.
+	{`(?:月薪|年薪|工资|薪酬|薪资|年终奖|奖金|总包|到手|税前|税后)[^0-9]{0,6}([0-9][0-9,.]*\s*(?:万元|万|元|k|K)?)`, "salary_amount", CatPII, store.LevelConfidential, 1},
+	{`([0-9][0-9,.]*\s*(?:万元|万|元))[^0-9]{0,4}(?:月薪|年薪|工资|薪酬|薪资|年终奖|奖金|总包)`, "salary_amount", CatPII, store.LevelConfidential, 1},
 }
 
 // NewDetector builds a detector from banned and custom word lists.
@@ -79,7 +86,8 @@ func NewDetector(bannedWords, customWords []string) *Detector {
 			kind  string
 			cat   Category
 			level store.DataLevel
-		}{regexp.MustCompile(bp.pat), bp.kind, bp.cat, bp.level})
+			group int
+		}{regexp.MustCompile(bp.pat), bp.kind, bp.cat, bp.level, bp.group})
 	}
 	return d
 }
@@ -111,8 +119,12 @@ func (d *Detector) Scan(text string) []Finding {
 		}
 	}
 	for _, rp := range d.regexps {
-		for _, loc := range rp.re.FindAllStringIndex(text, -1) {
-			out = append(out, Finding{Category: rp.cat, Kind: rp.kind, Value: text[loc[0]:loc[1]], Start: loc[0], End: loc[1], Level: rp.level})
+		for _, loc := range rp.re.FindAllStringSubmatchIndex(text, -1) {
+			start, end := loc[0], loc[1]
+			if rp.group > 0 && loc[2*rp.group] >= 0 {
+				start, end = loc[2*rp.group], loc[2*rp.group+1]
+			}
+			out = append(out, Finding{Category: rp.cat, Kind: rp.kind, Value: text[start:end], Start: start, End: end, Level: rp.level})
 		}
 	}
 	out = append(out, d.scanNormalized(text, out)...)
@@ -172,8 +184,12 @@ func (d *Detector) scanNormalized(text string, existing []Finding) []Finding {
 	}
 	regexHits := func(view normalize.Normalized) {
 		for _, rp := range d.regexps {
-			for _, loc := range rp.re.FindAllStringIndex(view.Text, -1) {
-				s, e := view.MapByteRange(loc[0], loc[1])
+			for _, loc := range rp.re.FindAllStringSubmatchIndex(view.Text, -1) {
+				start, end := loc[0], loc[1]
+				if rp.group > 0 && loc[2*rp.group] >= 0 {
+					start, end = loc[2*rp.group], loc[2*rp.group+1]
+				}
+				s, e := view.MapByteRange(start, end)
 				add(Finding{Category: rp.cat, Kind: rp.kind, Value: text[s:e], Start: s, End: e, Level: rp.level})
 			}
 		}
