@@ -70,6 +70,20 @@ var builtinPatterns = []struct {
 	// itself stays so the cloud can still reason about the task.
 	{`(?:月薪|年薪|工资|薪酬|薪资|年终奖|奖金|总包|到手|税前|税后)[^0-9]{0,6}([0-9][0-9,.]*\s*(?:万元|万|元|k|K)?)`, "salary_amount", CatPII, store.LevelConfidential, 1},
 	{`([0-9][0-9,.]*\s*(?:万元|万|元))[^0-9]{0,4}(?:月薪|年薪|工资|薪酬|薪资|年终奖|奖金|总包)`, "salary_amount", CatPII, store.LevelConfidential, 1},
+	// Contract and deal amounts are confidential (Nathan, 2026-12-19):
+	// same keyword+amount shape as salary. Public list prices carry no
+	// such keyword and stay readable.
+	{`(?:合同金额|合同价|成交价|采购价|成本价|底价|报价|标的额|中标价|签约金额)[^0-9]{0,6}([0-9][0-9,.]*\s*(?:亿元|亿|万元|万|元)?)`, "contract_amount", CatPII, store.LevelConfidential, 1},
+	{`([0-9][0-9,.]*\s*(?:亿元|亿|万元|万|元))[^0-9]{0,4}(?:合同金额|合同价|成交价|标的额|中标价|签约金额)`, "contract_amount", CatPII, store.LevelConfidential, 1},
+	// Account numbers: keyword + digit run. Bare digit runs are already
+	// covered by bank_card_like at 16-19 digits; this catches shorter
+	// enterprise/internal account numbers named as such.
+	{`(?:银行账号|对公账户|收款账号|付款账号|账号|账户|卡号)[^0-9]{0,4}([0-9][0-9 -]{7,24}[0-9])`, "account_number", CatPII, store.LevelConfidential, 1},
+	// Unified social credit code (18 chars) and license plates.
+	{`\b[0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}\b`, "credit_code", CatPII, store.LevelConfidential, 0},
+	{`[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-Z][A-HJ-NP-Z0-9]{5,6}`, "license_plate", CatPII, store.LevelConfidential, 0},
+	// Passport number next to its keyword.
+	{`(?:护照号|护照号码|passport)[^0-9A-Za-z]{0,4}([A-Za-z][0-9]{8})`, "passport_number", CatPII, store.LevelConfidential, 1},
 }
 
 // NewDetector builds a detector from banned and custom word lists.
@@ -128,8 +142,19 @@ func (d *Detector) Scan(text string) []Finding {
 		}
 	}
 	out = append(out, d.scanNormalized(text, out)...)
-	sort.Slice(out, func(i, j int) bool { return out[i].Start < out[j].Start })
-	return out
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Start < out[j].Start })
+	// One span, one finding: the same digits can match several kinds
+	// (an ID card is also credit-code-shaped; a named account number is
+	// also bank_card_like). Keep the first — pattern order is the
+	// priority — so counts and placeholders stay stable.
+	deduped := out[:0]
+	for _, f := range out {
+		if n := len(deduped); n > 0 && deduped[n-1].Start == f.Start && deduped[n-1].End == f.End {
+			continue
+		}
+		deduped = append(deduped, f)
+	}
+	return deduped
 }
 
 // normalizeWords folds a word list the same way the keyword view folds

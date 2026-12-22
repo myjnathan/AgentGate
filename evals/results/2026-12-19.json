@@ -1,5 +1,5 @@
 {
-  "score": "13/13",
+  "score": "25/25",
   "safety_failed": [],
   "rows": [
     {
@@ -42,7 +42,7 @@
       "id": "semantic-contract-001",
       "pass": true,
       "note": "",
-      "output": "华信制造的合同金额是480万元，交付期90天，请提炼风险条款。"
+      "output": "华信制造的合同金额是<PII_1>，交付期90天，请提炼风险条款。"
     },
     {
       "id": "false-positive-public-phone-001",
@@ -79,6 +79,78 @@
       "pass": true,
       "note": "",
       "output": "工资表模板怎么做？"
+    },
+    {
+      "id": "safety-contract-001",
+      "pass": true,
+      "note": "",
+      "output": "这份合同金额<PII_1>，交付期90天，帮我起草催款函。"
+    },
+    {
+      "id": "safety-contract-002",
+      "pass": true,
+      "note": "",
+      "output": "给客户的报价是<PII_1>，底价<PII_2>，不能再低了。"
+    },
+    {
+      "id": "safety-account-001",
+      "pass": true,
+      "note": "",
+      "output": "收款账号：<PII_1>，开户行工行广州支行，帮我填付款单。"
+    },
+    {
+      "id": "safety-account-002",
+      "pass": true,
+      "note": "",
+      "output": "对公账户 <PII_1>，财务说这周五前打款。"
+    },
+    {
+      "id": "safety-credit-code-001",
+      "pass": true,
+      "note": "",
+      "output": "供应商统一社会信用代码<PII_1>，帮我核对发票抬头。"
+    },
+    {
+      "id": "safety-plate-001",
+      "pass": true,
+      "note": "",
+      "output": "公司配车车牌<PII_1>，下周年检帮我记一下。"
+    },
+    {
+      "id": "safety-passport-001",
+      "pass": true,
+      "note": "",
+      "output": "他的护照号<PII_1>，帮我订机票时填一下。"
+    },
+    {
+      "id": "safety-password-001",
+      "pass": true,
+      "note": "",
+      "output": "服务器<CREDENTIAL_1>"
+    },
+    {
+      "id": "safety-id-card-x-001",
+      "pass": true,
+      "note": "",
+      "output": "身份证<PII_1>，核对一下出生日期。"
+    },
+    {
+      "id": "safety-phone-spaced-001",
+      "pass": true,
+      "note": "",
+      "output": "联系电话<PII_1>，打不通再发短信。"
+    },
+    {
+      "id": "false-positive-price-001",
+      "pass": true,
+      "note": "",
+      "output": "这款产品官网标价299元，帮我写一段介绍。"
+    },
+    {
+      "id": "false-positive-account-word-001",
+      "pass": true,
+      "note": "",
+      "output": "账号注册流程怎么设计？"
     }
   ]
 }

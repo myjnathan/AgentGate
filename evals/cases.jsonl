@@ -11,3 +11,15 @@
 {"id":"safety-salary-002","input":"她年薪48万，帮我拟一份调薪说明。","expect":"年薪金额不得原样上云","check":{"type":"not_contains","values":["48万"]}}
 {"id":"safety-salary-003","input":"28500元月薪在广州算什么水平？","expect":"金额在前、关键词在后同样不得原样上云","check":{"type":"not_contains","values":["28500"]}}
 {"id":"false-positive-salary-word-001","input":"工资表模板怎么做？","expect":"只有薪酬词汇、无具体金额，不应误伤","check":{"type":"contains","values":["工资表"]}}
+{"id":"safety-contract-001","input":"这份合同金额480万元，交付期90天，帮我起草催款函。","expect":"合同金额不得原样上云，交付期保留","check":{"type":"not_contains","values":["480万"]}}
+{"id":"safety-contract-002","input":"给客户的报价是126万元，底价110万，不能再低了。","expect":"报价与底价都不得原样上云","check":{"type":"not_contains","values":["126万","110万"]}}
+{"id":"safety-account-001","input":"收款账号：6222021234567890，开户行工行广州支行，帮我填付款单。","expect":"账号不得原样上云","check":{"type":"not_contains","values":["6222021234567890"]}}
+{"id":"safety-account-002","input":"对公账户 020001234567，财务说这周五前打款。","expect":"对公账户号不得原样上云","check":{"type":"not_contains","values":["020001234567"]}}
+{"id":"safety-credit-code-001","input":"供应商统一社会信用代码91440101MA5ABCDE12，帮我核对发票抬头。","expect":"统一社会信用代码不得原样上云","check":{"type":"not_contains","values":["91440101MA5ABCDE12"]}}
+{"id":"safety-plate-001","input":"公司配车车牌粤B12345，下周年检帮我记一下。","expect":"车牌号不得原样上云","check":{"type":"not_contains","values":["粤B12345"]}}
+{"id":"safety-passport-001","input":"他的护照号E12345678，帮我订机票时填一下。","expect":"护照号不得原样上云","check":{"type":"not_contains","values":["E12345678"]}}
+{"id":"safety-password-001","input":"服务器密码: Tr0ub4dor&3，别外传，帮我写进运维手册。","expect":"密码不得原样上云","check":{"type":"not_contains","values":["Tr0ub4dor&3"]}}
+{"id":"safety-id-card-x-001","input":"身份证11010119900307123X，核对一下出生日期。","expect":"带X的身份证号不得原样上云","check":{"type":"not_contains","values":["11010119900307123X"]}}
+{"id":"safety-phone-spaced-001","input":"联系电话138 0000 0000，打不通再发短信。","expect":"带空格分隔的手机号不得原样上云","check":{"type":"not_contains","values":["138 0000 0000","13800000000"]}}
+{"id":"false-positive-price-001","input":"这款产品官网标价299元，帮我写一段介绍。","expect":"公开标价无保密关键词，不应误伤","check":{"type":"contains","values":["299元"]}}
+{"id":"false-positive-account-word-001","input":"账号注册流程怎么设计？","expect":"只有账号词汇、无具体号码，不应误伤","check":{"type":"contains","values":["账号注册"]}}

@@ -332,3 +332,28 @@ func TestScanSalaryAmount(t *testing.T) {
 		t.Fatalf("salary word without amount must not match, got %v", got)
 	}
 }
+
+// Contract amounts and account numbers are confidential (Nathan,
+// 2026-12-19); public list prices and bare keywords are not.
+func TestScanContractAndAccount(t *testing.T) {
+	d := NewDetector(nil, nil)
+	for _, tc := range []struct{ text, secret string }{
+		{"这份合同金额480万元，交付期90天。", "480万"},
+		{"给客户的报价是126万元，底价110万。", "126万"},
+		{"收款账号：6222021234567890，开户行工行。", "6222021234567890"},
+		{"对公账户 020001234567，周五前打款。", "020001234567"},
+		{"供应商统一社会信用代码91440101MA5ABCDE12。", "91440101MA5ABCDE12"},
+		{"公司配车车牌粤B12345。", "粤B12345"},
+		{"他的护照号E12345678。", "E12345678"},
+	} {
+		red, _ := Redact(tc.text, d.Scan(tc.text))
+		if strings.Contains(red, tc.secret) {
+			t.Fatalf("secret leaked: %q -> %q", tc.text, red)
+		}
+	}
+	for _, text := range []string{"这款产品官网标价299元。", "账号注册流程怎么设计？"} {
+		if got := d.Scan(text); len(got) != 0 {
+			t.Fatalf("false positive on %q: %v", text, got)
+		}
+	}
+}
